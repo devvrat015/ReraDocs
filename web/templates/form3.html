@@ -13,7 +13,17 @@
   </p>
   <table>
     <tr><th>Promoter</th><td>{{ val(a.promoter) }}</td>
-        <th>Project</th><td>{{ val(a.project_name) }}</td></tr>
+        <th>Project</th>
+        <td>
+          {% if a.project_name.status == 'found' %}
+            {{ val(a.project_name) }}
+          {% elif a.project_name_from_manifest %}
+            {{ a.project_name_from_manifest }}
+            <span class="badge ambiguous" title="Not confirmed in the document's own text — this is how the file was labeled when supplied.">from manifest</span>
+          {% else %}
+            &mdash;
+          {% endif %}
+        </td></tr>
     <tr><th>RERA number</th>
         <td>{{ val(a.rera_number) }}
             {% if a.rera_number.status != 'found' %}<span class="badge ambiguous">{{ a.rera_number.status }}</span>{% endif %}</td>

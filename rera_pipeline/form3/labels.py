@@ -43,6 +43,69 @@ AS_ON_RE = re.compile(
     r"AS\s+ON\s+([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})", re.IGNORECASE
 )
 
+# --- header fallbacks: the compliance sentence --------------------------
+# When a document has no "Project Name:" / "Promoter's Name:" label (3 of
+# the 5 newly added templates don't), the required RERA-compliance
+# sentence is still there and names both — checked against the actual
+# OCR text of five documents before writing these, not guessed:
+#
+#   Ganga Asmi:  "...issued for RERA compliance for GANGA ASMI WING 1
+#                 having MahaRERA Registration P52100027644 ... being
+#                 developed by SHANTI MOHAN DEVELOPERS LLP management..."
+#   Godrej:      '...issued for RERA compliance for the "Godrej Meadows"
+#                 having MahaRERA Registration Number ... being developed
+#                 by Mahalunge Township Developers Private Limited'
+#   Montage:     "...issued for RERA compliance ... the project Montage
+#                 being developed by M/s Golden Kalash Housing LLP..."
+#   Nandha:      "...issued for RERA compliance for the Company AMIT
+#                 DEVELOPERS and is based on..." (Nandha's own labeled
+#                 RERA-number field is corrupted — see
+#                 Form3Analysis.project_name_from_manifest for how that
+#                 case is handled instead of guessed from this sentence)
+#   Portia:      "...issued for RERA compliance for the Company VILAS
+#                 JAVDEKAR LIFESTYLE DEVELOPERS PRIVATE LIMITED..."
+#
+# "the Company X" and "the project X" are unambiguous — the word in
+# between tells you which field X is. A bare name with neither word
+# (Ganga Asmi) is only trusted as the project when "having MahaRERA"
+# immediately follows, which is what distinguishes it from a promoter
+# name at that position.
+# Names wrap across a printed line ("M/s Golden Kalash\nHousing LLP") in
+# several of these documents; matching is done against text with single
+# newlines flattened to spaces (see `_flatten`), so the capture itself
+# can include an internal space freely, and only genuine paragraph
+# breaks ("\n\n", preserved by flattening) end it.
+_NAME_CHARS = r"[A-Za-z0-9][A-Za-z0-9 .,&'/\-]{1,78}?"
+# "and is based on" shortened to "and is based": OCR read it as "and is
+# based un the tecords" on one document — the trailing word is exactly
+# the kind of single-word misread these patterns need to tolerate,
+# because the words before it are what reliably marks the name's end.
+_NAME_END = r"(?=\s*(?:and is based|as on|having|management of the Company|being developed by|[.\n]))"
+
+DEVELOPED_BY_RE = re.compile(
+    rf"being developed by\s+({_NAME_CHARS}){_NAME_END}", re.IGNORECASE)
+COMPLIANCE_PROMOTER_RE = re.compile(
+    rf"RERA compliance for the Company\s+({_NAME_CHARS}){_NAME_END}", re.IGNORECASE)
+COMPLIANCE_PROJECT_QUOTED_RE = re.compile(
+    r'RERA compliance for (?:the )?["“]([^"”]{2,70})["”]', re.IGNORECASE)
+COMPLIANCE_PROJECT_LABELED_RE = re.compile(
+    rf"RERA compliance for the project\s+({_NAME_CHARS}){_NAME_END}", re.IGNORECASE)
+COMPLIANCE_PROJECT_BARE_RE = re.compile(
+    rf"RERA compliance for(?! the Company| the project)\s+({_NAME_CHARS})\s+having\s+MahaRERA",
+    re.IGNORECASE)
+# Subject-line variant, for documents with no compliance sentence at all
+# (Epic Phase 1: "Certificate of Financial Progress of Work EPIC PHASE 1
+# Having MahaRERA Registration Number..." — printed "1" OCR'd as "|",
+# hence the "[\s|]+" separator below rather than plain "\s+": the digit
+# itself is part of the project name and belongs in the capture, but
+# Tesseract's misread of it as a bare pipe would otherwise break the
+# match between the name and "Having").
+SUBJECT_PROJECT_BARE_RE = re.compile(
+    rf"Certificate of Financial Progress of(?: Work)?(?: of)?\s+({_NAME_CHARS})[\s|]+(?:Having|having)\s+MahaRERA",
+    re.IGNORECASE)
+SUBJECT_PROJECT_QUOTED_RE = re.compile(
+    r'Certificate of Financial Progress of\s*["“]([^"”]{2,70})["”]', re.IGNORECASE)
+
 # --- cost table line items ----------------------------------------------
 # (key, display label, matching pattern)
 LAND_COST_LINES = [

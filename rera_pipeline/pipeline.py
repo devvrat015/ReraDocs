@@ -124,7 +124,8 @@ def _run_form3_analysis(conn, document, run_id: int, pages: list[PageOutcome]) -
             return
 
         analysis = analyse_form3(
-            form3_pages, document_id=document.id, source_filename=document.filename
+            form3_pages, document_id=document.id, source_filename=document.filename,
+            manifest_project_name=document.project_name,
         )
         storage.save_form3_analysis(
             conn, document.id, run_id, analysis.layout_style,

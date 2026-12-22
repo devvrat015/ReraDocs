@@ -24,7 +24,18 @@ class Value:
 
     @property
     def found(self) -> bool:
-        return self.status == "found" and self.amount is not None
+        """True when the field has a usable value — numeric or text.
+
+        `amount` is only ever set for numeric fields (costs, dates as
+        ISO strings); identity fields like promoter or project_name
+        carry their value in `raw_text` instead and never set `amount`.
+        Requiring `amount is not None` unconditionally silently
+        undercounted every text field as "not found" even when
+        extraction had correctly set status="found" — caught when
+        promoter/project_name coverage didn't move after a fix that
+        visibly worked on 7/7 documents.
+        """
+        return self.status == "found" and (self.amount is not None or self.raw_text is not None)
 
     def as_float(self) -> Optional[float]:
         try:
@@ -92,6 +103,14 @@ class Form3Analysis:
     # --- header / identity ---
     promoter: Value = field(default_factory=Value)
     project_name: Value = field(default_factory=Value)
+    # Never merged into project_name above: this is a caller-supplied
+    # assertion (how the PDF was labeled/filed), not something the
+    # document itself states. Kept separate and separately labeled so a
+    # document whose own text never names its project (Nandha Residency's
+    # RERA-number field has the project name typed into it by mistake,
+    # and nowhere else) still shows something useful without presenting
+    # it as document-confirmed fact.
+    project_name_from_manifest: Optional[str] = None
     project_address: Value = field(default_factory=Value)
     registered_office: Value = field(default_factory=Value)
     rera_number: Value = field(default_factory=Value)

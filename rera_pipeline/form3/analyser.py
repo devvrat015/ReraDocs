@@ -104,8 +104,10 @@ class _PageView:
 
 
 def analyse_form3(pages: list[Page], document_id: Optional[str] = None,
-                  source_filename: Optional[str] = None) -> Form3Analysis:
-    analysis = Form3Analysis(document_id=document_id, source_filename=source_filename)
+                  source_filename: Optional[str] = None,
+                  manifest_project_name: Optional[str] = None) -> Form3Analysis:
+    analysis = Form3Analysis(document_id=document_id, source_filename=source_filename,
+                             project_name_from_manifest=manifest_project_name)
     views = [_PageView(p) for p in pages if p.words or p.text]
     if not views:
         analysis.warnings.append("No readable pages supplied to the Form 3 analyser.")
@@ -233,6 +235,69 @@ def _extract_header(analysis: Form3Analysis, views: list[_PageView]) -> None:
                 amount=None, raw_text=match.group(1), page=view.number,
                 confidence=view.confidence, status="found")
             break
+
+    _extract_header_from_compliance_sentence(analysis, views)
+
+
+def _flatten(text: str) -> str:
+    """Single newlines -> space, paragraph breaks -> ".".
+
+    A mid-sentence line wrap ("being developed by Yashada\nWorld", "M/s
+    Golden Kalash\nHousing LLP") must join into one name — a plain
+    newline-to-space flatten fixes that. But collapsing *every* newline
+    this way breaks the opposite case: Epic Phase 1's promoter sentence
+    has no punctuation before the table that follows it
+    ("...developed by Yashada World\n\nEstimated Cost (At the time
+    of..."), so with no newline left to stop on, the name-end lookahead
+    ran straight past it and the whole match failed. A paragraph break
+    (2+ newlines) is a real boundary between the sentence and whatever
+    comes next, so it becomes an explicit "." instead of disappearing —
+    keeping that signal for `_NAME_END` to terminate on.
+    """
+    text = re.sub(r"\n{2,}", ". ", text)
+    return text.replace("\n", " ")
+
+
+def _first_match_any(views: list[_PageView], patterns: list[re.Pattern]) -> Optional[tuple[str, _PageView]]:
+    """First capture-group match for any pattern, searched across every
+    page — the compliance sentence sits wherever the template puts it
+    (page 1 intro on some documents, next to the signature on others)."""
+    for pattern in patterns:
+        for view in views:
+            match = pattern.search(_flatten(view.page.text))
+            if match:
+                name = match.group(1).strip(" .,'\"")
+                if len(name) >= 3:
+                    return name, view
+    return None
+
+
+def _extract_header_from_compliance_sentence(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """Fill promoter/project_name from the RERA-compliance sentence when no
+    labeled field gave them. See labels.py for the five real documents this
+    was built from; it only fires when the label-based search above found
+    nothing, so it never overrides a direct "Project Name:" / "Promoter's
+    Name:" match.
+    """
+    if analysis.promoter.status != "found":
+        found = _first_match_any(views, [L.DEVELOPED_BY_RE, L.COMPLIANCE_PROMOTER_RE])
+        if found:
+            name, view = found
+            analysis.promoter = Value(
+                amount=None, raw_text=name, page=view.number,
+                confidence=view.confidence, status="found")
+
+    if analysis.project_name.status != "found":
+        found = _first_match_any(views, [
+            L.COMPLIANCE_PROJECT_QUOTED_RE, L.COMPLIANCE_PROJECT_LABELED_RE,
+            L.SUBJECT_PROJECT_QUOTED_RE, L.COMPLIANCE_PROJECT_BARE_RE,
+            L.SUBJECT_PROJECT_BARE_RE,
+        ])
+        if found:
+            name, view = found
+            analysis.project_name = Value(
+                amount=None, raw_text=name, page=view.number,
+                confidence=view.confidence, status="found")
 
 
 # --- cost tables -----------------------------------------------------------
@@ -870,6 +935,14 @@ def _first_match(text: str, pattern: re.Pattern) -> Optional[str]:
 
 
 def _add_coverage_warnings(analysis: Form3Analysis) -> None:
+    if analysis.project_name.status != "found" and analysis.project_name_from_manifest:
+        analysis.warnings.append(
+            f"Project name was not found in this document's own text — not even in "
+            f"the compliance sentence most filings use. Showing "
+            f"'{analysis.project_name_from_manifest}' from the supplied manifest "
+            "instead; this is how the file was labeled when supplied, not something "
+            "the document itself confirms."
+        )
     if analysis.layout_style == "unknown":
         analysis.warnings.append(
             "Could not determine whether this filing uses one cost table with "
