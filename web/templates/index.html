@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Documents - RERA OCR PoC{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>Upload a PDF</h2>
+  <form action="{{ url_for('upload') }}" method="post" enctype="multipart/form-data">
+    <label>PDF file<input type="file" name="pdf_file" accept="application/pdf" required></label>
+    <label>Manifest (optional, manifest.json)<input type="file" name="manifest_file" accept="application/json"></label>
+    <button type="submit">Ingest &amp; run OCR + extraction</button>
+  </form>
+  <p class="muted">Runs natively if the PDF has usable text, otherwise Tesseract OCR; then rule-based field extraction; results are stored in SQLite.</p>
+</div>
+
+<div class="card">
+  <h2>Documents</h2>
+  {% if not rows %}
+    <p class="muted">No documents processed yet.</p>
+  {% else %}
+  <table>
+    <tr><th>Filename</th><th>Project</th><th>Type hint</th><th>Pages</th><th>Status</th><th>Native/OCR/Blank</th><th>Low-conf pages</th><th>Time (ms)</th></tr>
+    {% for row in rows %}
+    <tr>
+      <td><a href="{{ url_for('document_detail', document_id=row.doc.id) }}">{{ row.doc.filename }}</a></td>
+      <td>{{ row.doc.project_name or '-' }}</td>
+      <td>{{ row.doc.manifest_type_hint or '-' }}</td>
+      <td>{{ row.doc.page_count }}</td>
+      <td><span class="badge {{ (row.run.status if row.run else 'failed') }}">{{ row.run.status if row.run else 'no run' }}</span></td>
+      <td>{% if row.run %}{{ row.run.native_pages if row.run.native_pages is not none else '-' }} / {{ row.run.ocr_pages if row.run.ocr_pages is not none else '-' }} / {{ row.run.blank_pages if row.run.blank_pages is not none else '-' }}{% endif %}</td>
+      <td>{% if row.run %}{{ row.run.low_confidence_pages if row.run.low_confidence_pages is not none else '-' }}{% endif %}</td>
+      <td>{% if row.run and row.run.total_time_ms is not none %}{{ "%.0f"|format(row.run.total_time_ms) }}{% else %}-{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

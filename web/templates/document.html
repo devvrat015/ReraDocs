@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}{{ doc.filename }} - RERA OCR PoC{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('index') }}">&larr; All documents</a></p>
+
+<div class="card">
+  <h2>{{ doc.filename }}</h2>
+  <p class="muted">
+    document_id={{ doc.id }} &middot; sha256={{ doc.sha256[:16] }}&hellip; &middot;
+    size={{ doc.size_bytes }} bytes &middot; pages={{ doc.page_count }} &middot;
+    project={{ doc.project_name or '-' }} ({{ doc.project_id or '-' }}) &middot;
+    manifest_type_hint={{ doc.manifest_type_hint or '-' }}
+  </p>
+  {% if run %}
+  <p>
+    Run status: <span class="badge {{ run.status }}">{{ run.status }}</span>
+    &middot; native={{ run.native_pages if run.native_pages is not none else '-' }}
+    ocr={{ run.ocr_pages if run.ocr_pages is not none else '-' }}
+    blank={{ run.blank_pages if run.blank_pages is not none else '-' }}
+    low_confidence={{ run.low_confidence_pages if run.low_confidence_pages is not none else '-' }}
+    &middot; total_time={% if run.total_time_ms is not none %}{{ "%.0f"|format(run.total_time_ms) }} ms{% else %}-{% endif %}
+  </p>
+  {% if run.error %}
+  <p class="muted" style="color:#a3261e;">error: {{ run.error }}</p>
+  {% endif %}
+  {% endif %}
+  {% if has_form3 %}
+  <p><a href="{{ url_for('form3_report', document_id=doc.id) }}"><strong>View Form 3 analysis &rarr;</strong></a></p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Extracted fields</h2>
+  <table>
+    <tr><th>Field</th><th>Status</th><th>Value</th><th>Page</th><th>Confidence</th><th>Method</th><th>Evidence</th></tr>
+    {% for f in fields %}
+    <tr>
+      <td>{{ f.field_name }}</td>
+      <td><span class="badge {{ f.status }}">{{ f.status }}</span></td>
+      <td>{{ f.value if f.value is not none else (f.raw_text or '-') }}</td>
+      <td>{{ f.page_number if f.page_number is not none else '-' }}</td>
+      <td>{{ "%.0f"|format(f.confidence) if f.confidence is not none else '-' }}</td>
+      <td>{{ f.method }}</td>
+      <td class="muted">{{ f.evidence_snippet or '' }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% if warnings %}
+<div class="card">
+  <h2>Warnings / review flags ({{ warnings|length }})</h2>
+  <table>
+    <tr><th>Page</th><th>Code</th><th>Message</th></tr>
+    {% for w in warnings %}
+    <tr><td>{{ w.page_number if w.page_number is not none else '-' }}</td><td>{{ w.code }}</td><td>{{ w.message }}</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>Pages</h2>
+  {% for p in pages %}
+  <h3>Page {{ p.page_number }}
+    <span class="badge {{ p.method }}">{{ p.method }}</span>
+    {% if p.mean_confidence is not none %}<span class="badge {{ 'low' if p.mean_confidence < 55 else 'ok' }}">conf {{ "%.0f"|format(p.mean_confidence) }}</span>{% endif %}
+    <span class="muted">{{ p.width }}x{{ p.height }} &middot; {{ "%.0f"|format(p.processing_ms) }} ms &middot; {{ p.char_count }} chars</span>
+  </h3>
+  {% if p.text %}
+  <pre>{{ p.text }}</pre>
+  {% else %}
+  <p class="muted">(no text — blank page or OCR unavailable)</p>
+  {% endif %}
+  {% endfor %}
+</div>
+{% endblock %}

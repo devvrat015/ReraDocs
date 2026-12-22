@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{% block title %}RERA OCR PoC{% endblock %}</title>
+  <style>
+    body { font-family: -apple-system, Segoe UI, Arial, sans-serif; margin: 0; background: #f6f7f9; color: #1c1f24; }
+    header { background: #1c1f24; color: #fff; padding: 14px 24px; }
+    header a { color: #fff; text-decoration: none; font-weight: 600; }
+    main { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
+    table { border-collapse: collapse; width: 100%; background: #fff; margin-bottom: 20px; }
+    th, td { border: 1px solid #e1e4e8; padding: 6px 10px; font-size: 13px; text-align: left; vertical-align: top; }
+    th { background: #eef0f3; }
+    .card { background: #fff; border: 1px solid #e1e4e8; border-radius: 6px; padding: 16px; margin-bottom: 20px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+    .badge.ok, .badge.found, .badge.native { background: #d6f5dd; color: #176a33; }
+    .badge.ocr { background: #dceeff; color: #1a5fa8; }
+    .badge.blank { background: #eee; color: #777; }
+    .badge.failed, .badge.not_found { background: #fde2e1; color: #a3261e; }
+    .badge.ambiguous, .badge.conflicting, .badge.low { background: #fff3cd; color: #8a6200; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #fafafa; padding: 10px; border: 1px solid #eee; max-height: 320px; overflow: auto; font-size: 12px; }
+    .muted { color: #666; font-size: 12px; }
+    input[type=file] { display: block; margin-bottom: 8px; }
+    button { background: #1c1f24; color: #fff; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <header><a href="{{ url_for('index') }}">RERA OCR PoC &mdash; Phase 1</a></header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

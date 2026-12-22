@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% block title %}Form 3 analysis - {{ doc.filename }}{% endblock %}
+{% macro val(v) %}{% if v.amount %}{{ "{:,}".format(v.amount|float|round|int) }}{% elif v.raw_text %}{{ v.raw_text }}{% else %}&mdash;{% endif %}{% endmacro %}
+{% macro money(a) %}{% if a %}{{ "{:,}".format(a|float|round|int) }}{% else %}&mdash;{% endif %}{% endmacro %}
+{% block content %}
+<p><a href="{{ url_for('document_detail', document_id=doc.id) }}">&larr; Back to document</a></p>
+
+<div class="card">
+  <h2>Form 3 analysis &mdash; {{ doc.filename }}</h2>
+  <p class="muted">
+    Layout: <strong>{{ a.layout_style.replace('_', ' ') }}</strong> &middot;
+    headline fields found: {{ cov.found }}/{{ cov.total }}
+  </p>
+  <table>
+    <tr><th>Promoter</th><td>{{ val(a.promoter) }}</td>
+        <th>Project</th><td>{{ val(a.project_name) }}</td></tr>
+    <tr><th>RERA number</th>
+        <td>{{ val(a.rera_number) }}
+            {% if a.rera_number.status != 'found' %}<span class="badge ambiguous">{{ a.rera_number.status }}</span>{% endif %}</td>
+        <th>Certificate as on</th><td>{{ val(a.certificate_as_on_date) }}</td></tr>
+    <tr><th>Registered office</th><td colspan="3">{{ val(a.registered_office) }}</td></tr>
+    <tr><th>Project address</th><td colspan="3">{{ val(a.project_address) }}</td></tr>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Consistency checks</h2>
+  <p class="muted">The document checked against itself. A failure means either a misread digit or a genuine inconsistency &mdash; both need a human to look at the page.</p>
+  <table>
+    <tr><th>Check</th><th>Result</th><th>Expected</th><th>Observed</th><th>Difference</th></tr>
+    {% for c in a.checks %}
+    <tr>
+      <td>{{ c.description }}<div class="muted">{{ c.message }}</div></td>
+      <td><span class="badge {{ 'found' if c.status == 'passed' else ('not_found' if c.status == 'failed' else 'ambiguous') }}">{{ c.status }}</span></td>
+      <td>{{ money(c.expected) }}</td>
+      <td>{{ money(c.observed) }}</td>
+      <td>{{ money(c.delta) }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+<div class="card">
+  <h2>Cost of the project</h2>
+  <table>
+    <tr><th>Line item</th><th>Estimated</th><th>Incurred / actual</th></tr>
+    {% for line in a.cost_lines %}
+    <tr>
+      <td>{{ line.label }}</td>
+      <td>{{ val(line.estimated) }}{% if line.estimated.status == 'ambiguous' %} <span class="badge ambiguous">check</span>{% endif %}</td>
+      <td>{{ val(line.incurred) }}{% if line.incurred.status == 'ambiguous' %} <span class="badge ambiguous">check</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    <tr><th>{{ a.subtotal_land.label }}</th><td><strong>{{ val(a.subtotal_land.estimated) }}</strong></td><td><strong>{{ val(a.subtotal_land.incurred) }}</strong></td></tr>
+    <tr><th>{{ a.subtotal_development.label }}</th><td><strong>{{ val(a.subtotal_development.estimated) }}</strong></td><td><strong>{{ val(a.subtotal_development.incurred) }}</strong></td></tr>
+    <tr><th>{{ a.total_cost.label }}</th><td><strong>{{ val(a.total_cost.estimated) }}</strong></td><td><strong>{{ val(a.total_cost.incurred) }}</strong></td></tr>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Withdrawal position</h2>
+  <table>
+    <tr><th>Completion</th><td>{{ a.percent_completion.raw_text or '&mdash;'|safe }}</td></tr>
+    <tr><th>Gross withdrawable</th><td>{{ val(a.gross_withdrawable) }}</td></tr>
+    <tr><th>Already withdrawn</th><td>{{ val(a.amount_withdrawn) }}</td></tr>
+    <tr><th>Net withdrawable under this certificate</th>
+        <td><strong>{{ val(a.net_withdrawable) }}</strong>
+        {% if a.net_withdrawable.status == 'ambiguous' %}<span class="badge ambiguous">failed a check &mdash; verify</span>{% endif %}</td></tr>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Receivables</h2>
+  <table>
+    <tr><th></th><th>Unit consideration</th><th>Received</th><th>Balance</th></tr>
+    <tr>
+      <th>Sold inventory total <span class="muted">({{ a.sold_totals_source.replace('_',' ') }})</span></th>
+      <td>{{ money(a.sold_totals.consideration) }}</td>
+      <td>{{ money(a.sold_totals.received) }}</td>
+      <td>{{ money(a.sold_totals.balance) }}</td>
+    </tr>
+  </table>
+  <p class="muted">{{ a.sold_rows|length }} sold rows and {{ a.unsold_rows|length }} unsold rows read from the annexure.</p>
+
+  {% if a.sold_rows %}
+  <table>
+    <tr><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Consideration</th><th>Received</th><th>Balance</th><th>Page</th></tr>
+    {% for r in a.sold_rows[:40] %}
+    <tr><td>{{ r.wing or '&mdash;'|safe }}</td><td>{{ r.unit_number or '&mdash;'|safe }}</td>
+        <td>{{ r.carpet_area or '&mdash;'|safe }}</td><td>{{ money(r.consideration) }}</td>
+        <td>{{ money(r.received) }}</td><td>{{ money(r.balance) }}</td><td>{{ r.page }}</td></tr>
+    {% endfor %}
+  </table>
+  {% if a.sold_rows|length > 40 %}<p class="muted">Showing the first 40 of {{ a.sold_rows|length }}.</p>{% endif %}
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Reconciliation, bank account and finance</h2>
+  <table>
+    <tr><th>Balance cost to complete</th><td>{{ val(a.balance_cost_to_complete) }}</td>
+        <th>Balance receivables (sold)</th><td>{{ val(a.balance_receivables_sold) }}</td></tr>
+    <tr><th>Unsold area</th><td>{{ a.unsold_area.raw_text or '&mdash;'|safe }}</td>
+        <th>Estimated unsold proceeds</th><td>{{ val(a.estimated_unsold_proceeds) }}</td></tr>
+    <tr><th>Estimated total receivables</th><td>{{ val(a.estimated_total_receivables) }}</td>
+        <th>Deposit rule</th><td>{{ a.deposit_rule_percent.raw_text or '&mdash;'|safe }}</td></tr>
+    <tr><th>Bank deposits</th><td>{{ val(a.bank_deposits) }}</td>
+        <th>Bank withdrawals</th><td>{{ val(a.bank_withdrawals) }}</td></tr>
+    <tr><th>Closing balance</th><td>{{ val(a.bank_closing_balance) }}</td><th></th><td></td></tr>
+  </table>
+  {% if a.finance_rows %}
+  <h3>Means of finance</h3>
+  <table>
+    <tr><th>Particulars</th><th>Amounts</th><th>Page</th></tr>
+    {% for row in a.finance_rows %}
+    <tr><td>{{ row.particulars }}</td><td>{{ row.raw|join(' &middot; ')|safe }}</td><td>{{ row.page }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Certifying accountant</h2>
+  <table>
+    <tr><th>Firm</th><td>{{ val(a.ca_firm) }}</td><th>Membership no.</th><td>{{ val(a.ca_membership_no) }}</td></tr>
+    <tr><th>FRN</th><td>{{ val(a.ca_frn) }}</td><th>UDIN</th><td>{{ val(a.ca_udin) }}</td></tr>
+    <tr><th>Signed on</th><td>{{ val(a.certificate_date) }}</td><th>Place</th><td>{{ val(a.certificate_place) }}</td></tr>
+  </table>
+</div>
+
+{% if a.warnings %}
+<div class="card">
+  <h2>Caveats</h2>
+  <ul>{% for w in a.warnings %}<li class="muted">{{ w }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>Sections found in this filing</h2>
+  <table>
+    <tr><th>Section</th><th>Present</th><th>Pages</th></tr>
+    {% for s in a.sections %}
+    <tr><td>{{ s.title }}</td>
+        <td><span class="badge {{ 'found' if s.present else 'not_found' }}">{{ 'yes' if s.present else 'no' }}</span></td>
+        <td>{{ s.pages|join(', ') if s.pages else '&mdash;'|safe }}</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

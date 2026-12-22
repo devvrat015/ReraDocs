@@ -1,0 +1,163 @@
+"""Standard output shape for a Form 3 analysis.
+
+Every monetary value keeps both the normalized decimal string and the
+raw OCR text it came from, plus the page it was read off, so a reviewer
+can always get back to the source. Absent values are explicit (`None`
+with a status) rather than silently missing keys — a Form 3 that
+genuinely omits a section must be distinguishable from one the analyser
+failed to read.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Optional
+
+
+@dataclass
+class Value:
+    """One extracted value with its provenance."""
+    amount: Optional[str] = None       # canonical decimal string, no separators
+    raw_text: Optional[str] = None     # exactly as OCR read it
+    page: Optional[int] = None
+    confidence: Optional[float] = None
+    status: str = "not_found"          # found | not_found | ambiguous
+
+    @property
+    def found(self) -> bool:
+        return self.status == "found" and self.amount is not None
+
+    def as_float(self) -> Optional[float]:
+        try:
+            return float(self.amount) if self.amount is not None else None
+        except (TypeError, ValueError):
+            return None
+
+
+@dataclass
+class CostLine:
+    """One line item of the cost tables, with both bases where present."""
+    key: str
+    label: str
+    estimated: Value = field(default_factory=Value)
+    incurred: Value = field(default_factory=Value)
+
+
+@dataclass
+class UnitRow:
+    """One row of the receivables annexure (Table C) or unsold valuation.
+
+    `granularity` records whether this row is a single flat or an
+    aggregate over a building/floor range — the two real samples differ
+    on this, and treating an aggregate as a unit would be wrong.
+    """
+    granularity: str                      # unit | aggregate | unknown
+    wing: Optional[str] = None
+    unit_number: Optional[str] = None
+    carpet_area: Optional[str] = None
+    consideration: Optional[str] = None
+    received: Optional[str] = None
+    balance: Optional[str] = None
+    page: Optional[int] = None
+    raw_cells: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Section:
+    """Presence/location record for one standard Form 3 section."""
+    key: str
+    title: str
+    present: bool
+    pages: list[int] = field(default_factory=list)
+    note: Optional[str] = None
+
+
+@dataclass
+class Check:
+    """One arithmetic consistency check against the extracted numbers."""
+    rule: str
+    description: str
+    status: str                 # passed | failed | inconclusive
+    expected: Optional[str] = None
+    observed: Optional[str] = None
+    delta: Optional[str] = None
+    message: str = ""
+
+
+@dataclass
+class Form3Analysis:
+    document_id: Optional[str] = None
+    source_filename: Optional[str] = None
+    layout_style: str = "unknown"   # merged_columns | split_tables | unknown
+
+    # --- header / identity ---
+    promoter: Value = field(default_factory=Value)
+    project_name: Value = field(default_factory=Value)
+    project_address: Value = field(default_factory=Value)
+    registered_office: Value = field(default_factory=Value)
+    rera_number: Value = field(default_factory=Value)
+    certificate_as_on_date: Value = field(default_factory=Value)
+
+    # --- cost tables (A / B) ---
+    cost_lines: list[CostLine] = field(default_factory=list)
+    subtotal_land: CostLine = field(default_factory=lambda: CostLine("subtotal_land", "Sub-total of land cost"))
+    subtotal_development: CostLine = field(default_factory=lambda: CostLine("subtotal_development", "Sub-total of development cost"))
+    total_cost: CostLine = field(default_factory=lambda: CostLine("total_cost", "Total cost of the project"))
+
+    # --- progress / withdrawal summary ---
+    percent_completion: Value = field(default_factory=Value)
+    gross_withdrawable: Value = field(default_factory=Value)
+    amount_withdrawn: Value = field(default_factory=Value)
+    net_withdrawable: Value = field(default_factory=Value)
+
+    # --- receivables (Table C + unsold valuation) ---
+    sold_rows: list[UnitRow] = field(default_factory=list)
+    sold_totals: UnitRow = field(default_factory=lambda: UnitRow(granularity="aggregate"))
+    sold_totals_source: str = "none"          # printed | row_sum | none
+    unsold_rows: list[UnitRow] = field(default_factory=list)
+    unsold_ready_reckoner_rate: Value = field(default_factory=Value)
+
+    # --- reconciliation (Table D) ---
+    balance_cost_to_complete: Value = field(default_factory=Value)
+    balance_receivables_sold: Value = field(default_factory=Value)
+    unsold_area: Value = field(default_factory=Value)
+    estimated_unsold_proceeds: Value = field(default_factory=Value)
+    estimated_total_receivables: Value = field(default_factory=Value)
+    deposit_rule_percent: Value = field(default_factory=Value)
+
+    # --- bank account (Table E) ---
+    bank_deposits: Value = field(default_factory=Value)
+    bank_withdrawals: Value = field(default_factory=Value)
+    bank_closing_balance: Value = field(default_factory=Value)
+
+    # --- means of finance (Table F) ---
+    finance_rows: list[dict[str, Any]] = field(default_factory=list)
+
+    # --- CA sign-off (Table G) ---
+    ca_firm: Value = field(default_factory=Value)
+    ca_name: Value = field(default_factory=Value)
+    ca_frn: Value = field(default_factory=Value)
+    ca_membership_no: Value = field(default_factory=Value)
+    ca_udin: Value = field(default_factory=Value)
+    certificate_date: Value = field(default_factory=Value)
+    certificate_place: Value = field(default_factory=Value)
+    ca_comments: Value = field(default_factory=Value)
+
+    # --- meta ---
+    sections: list[Section] = field(default_factory=list)
+    checks: list[Check] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def coverage(self) -> dict[str, int]:
+        """How many of the headline fields were actually found."""
+        headline = [
+            self.promoter, self.project_name, self.rera_number,
+            self.certificate_as_on_date, self.total_cost.estimated,
+            self.total_cost.incurred, self.percent_completion,
+            self.gross_withdrawable, self.amount_withdrawn, self.net_withdrawable,
+            self.ca_firm, self.ca_membership_no,
+        ]
+        found = sum(1 for v in headline if v.found)
+        return {"found": found, "total": len(headline)}
