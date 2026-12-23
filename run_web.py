@@ -1,5 +1,5 @@
-"""Entry point: python run_web.py — starts the local Flask UI on http://127.0.0.1:5000"""
-from web.app import app
+"""Entry point: python run_web.py — starts the local FastAPI UI on http://127.0.0.1:5000"""
+import uvicorn
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    uvicorn.run("web.app:app", host="127.0.0.1", port=5000, reload=False)

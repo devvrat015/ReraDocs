@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ doc.filename }} - RERA OCR PoC{% endblock %}
 {% block content %}
-<p><a href="{{ url_for('index') }}">&larr; All documents</a></p>
+<p><a href="/">&larr; All documents</a></p>
 
 <div class="card">
   <h2>{{ doc.filename }}</h2>
@@ -25,7 +25,7 @@
   {% endif %}
   {% endif %}
   {% if has_form3 %}
-  <p><a href="{{ url_for('form3_report', document_id=doc.id) }}"><strong>View Form 3 analysis &rarr;</strong></a></p>
+  <p><a href="/documents/{{ doc.id }}/form3"><strong>View Form 3 analysis &rarr;</strong></a></p>
   {% endif %}
 </div>
 

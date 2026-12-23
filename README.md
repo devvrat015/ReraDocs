@@ -3,7 +3,7 @@
 PDF + Manifest → Tesseract OCR → Rule-based extraction → Structured storage.
 
 This is a deliberately small, modular proof of concept: a synchronous
-pipeline plus a thin Flask UI, no async API/worker queue, no LLM calls, no
+pipeline plus a thin FastAPI UI, no async job queue, no LLM calls, no
 vector database. See `evaluation/report.md` for what was actually measured
 on the six real development PDFs, including known limitations and real
 bugs found/fixed while testing against them.
@@ -73,6 +73,26 @@ All runs write to `data/rera.db` (SQLite) plus uploaded files under
 `data/uploads/`; both are gitignored — they're local run output, not
 source.
 
+### JSON API
+
+A documented REST API lives alongside the HTML UI (same server, same
+port) — browse it interactively at `http://127.0.0.1:5000/docs`
+(FastAPI's auto-generated Swagger UI) once `run_web.py` is running:
+
+```
+POST /api/form3                        upload + process a PDF
+GET  /api/projects                     list known projects
+GET  /api/projects/{project_id}/snapshots   every processing run for a project
+GET  /api/form3/{document_id}          full normalized result (DEV-28 contract:
+                                        value/status/confidence/source_page/
+                                        source_label/validation_errors per field)
+GET  /api/runs/{run_id}                run status, warnings, model usage
+```
+
+`/api/chat` is intentionally not implemented — it needs the grounded
+chatbot (LLM + structured-output validation), which this pass doesn't
+include. See `evaluation/report.md` for what's been evaluated for that.
+
 ## Project layout
 
 ```
@@ -86,7 +106,7 @@ rera_pipeline/
                     table reading, and arithmetic consistency checks
   storage.py        SQLite schema + repository functions
   pipeline.py       orchestrates ingest -> probe -> OCR -> extract -> store
-web/                Flask app + templates (upload, document list, document detail)
+web/                FastAPI app + JSON API + templates (upload, document list, detail)
 evaluation/         evaluate.py (metrics) + report.md (findings, incl. manual spot-checks)
 run_pipeline.py     CLI entry point
 run_web.py          web UI entry point
@@ -95,8 +115,10 @@ run_web.py          web UI entry point
 ## What this is not
 
 Not the full application sketched in `D:\reraDocs\docs\architecture.md`
-(FastAPI, durable job queue, evidence/validation schema, provider
-gateway, budget accounting). That design is a proposal for a later,
-much larger build; this PoC exists to get a real, measured OCR +
-extraction baseline first, per the Phase 1 brief. No LLM/provider calls
-are made anywhere in this codebase.
+(durable job queue, evidence/validation schema, provider gateway,
+budget accounting). That design is a proposal for a later, much larger
+build; this PoC exists to get a real, measured OCR + extraction
+baseline first, per the Phase 1 brief. No LLM/provider calls are made
+anywhere in this codebase yet. FastAPI is used here only as a thin,
+synchronous web layer (see `web/app.py`'s docstring) — not the async
+job-queue architecture that document describes.

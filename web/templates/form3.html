@@ -3,7 +3,7 @@
 {% macro val(v) %}{% if v.amount %}{{ "{:,}".format(v.amount|float|round|int) }}{% elif v.raw_text %}{{ v.raw_text }}{% else %}&mdash;{% endif %}{% endmacro %}
 {% macro money(a) %}{% if a %}{{ "{:,}".format(a|float|round|int) }}{% else %}&mdash;{% endif %}{% endmacro %}
 {% block content %}
-<p><a href="{{ url_for('document_detail', document_id=doc.id) }}">&larr; Back to document</a></p>
+<p><a href="/documents/{{ doc.id }}">&larr; Back to document</a></p>
 
 <div class="card">
   <h2>Form 3 analysis &mdash; {{ doc.filename }}</h2>

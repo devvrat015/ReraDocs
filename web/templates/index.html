@@ -3,7 +3,7 @@
 {% block content %}
 <div class="card">
   <h2>Upload a PDF</h2>
-  <form action="{{ url_for('upload') }}" method="post" enctype="multipart/form-data">
+  <form action="/upload" method="post" enctype="multipart/form-data">
     <label>PDF file<input type="file" name="pdf_file" accept="application/pdf" required></label>
     <label>Manifest (optional, manifest.json)<input type="file" name="manifest_file" accept="application/json"></label>
     <button type="submit">Ingest &amp; run OCR + extraction</button>
@@ -20,7 +20,7 @@
     <tr><th>Filename</th><th>Project</th><th>Type hint</th><th>Pages</th><th>Status</th><th>Native/OCR/Blank</th><th>Low-conf pages</th><th>Time (ms)</th></tr>
     {% for row in rows %}
     <tr>
-      <td><a href="{{ url_for('document_detail', document_id=row.doc.id) }}">{{ row.doc.filename }}</a></td>
+      <td><a href="/documents/{{ row.doc.id }}">{{ row.doc.filename }}</a></td>
       <td>{{ row.doc.project_name or '-' }}</td>
       <td>{{ row.doc.manifest_type_hint or '-' }}</td>
       <td>{{ row.doc.page_count }}</td>
