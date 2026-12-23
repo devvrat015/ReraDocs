@@ -8,6 +8,13 @@ a value: a discrepancy in the source is a finding, not a bug to patch.
 
 Decimal is used rather than float so printed rupee amounts compare
 exactly; a one-rupee difference must not vanish into binary rounding.
+
+Each check function flags its own operand `Value` objects directly
+(via `Value.flag`) rather than returning a rule name that a separate
+step maps back to field names — a prior version used such a mapping and
+it silently covered none of the cost-sum checks' operands, because
+building the map by hand is easy to leave incomplete. Holding the actual
+references removes that whole class of mistake.
 """
 from __future__ import annotations
 
@@ -51,110 +58,96 @@ def run_checks(analysis: Form3Analysis) -> list[Check]:
     checks.append(_check_receivables_against_reconciliation(analysis))
     checks.append(_check_total_receivables(analysis))
     checks.append(_check_unit_rows_internally(analysis))
-    checks = [c for c in checks if c is not None]
-    _mark_operands_of_failed_checks(analysis, checks)
-    return checks
+    return [c for c in checks if c is not None]
 
 
-def _mark_operands_of_failed_checks(analysis: Form3Analysis, checks: list[Check]) -> None:
-    """Downgrade values involved in a failed check to `ambiguous`.
-
-    A figure that doesn't reconcile must not be presented with the same
-    confidence as one that does. Testing against the real documents,
-    this caught an OCR misread of the net withdrawable amount — the
-    single most consequential number on the certificate — which looked
-    perfectly plausible in isolation.
-    """
-    operands = {
-        "gross_minus_withdrawn_equals_net": (
-            "gross_withdrawable", "amount_withdrawn", "net_withdrawable"),
-        "land_plus_development_equals_total_estimated": (),
-        "land_plus_development_equals_total_incurred": (),
-    }
-    for check in checks:
-        if check.status != "failed":
-            continue
-        for name in operands.get(check.rule, ()):
-            value = getattr(analysis, name, None)
-            if value is not None and value.status == "found":
-                value.status = "ambiguous"
+def _flag_if_failed(check: Check, message: str, *values: Value) -> Check:
+    """Flag every operand with `message` when `check` failed."""
+    if check.status == "failed":
+        for value in values:
+            value.flag(message)
+    return check
 
 
 def _check_cost_sum(analysis: Form3Analysis, basis: str) -> Check:
-    land = _value_dec(getattr(analysis.subtotal_land, basis))
-    development = _value_dec(getattr(analysis.subtotal_development, basis))
-    total = _value_dec(getattr(analysis.total_cost, basis))
+    land = getattr(analysis.subtotal_land, basis)
+    development = getattr(analysis.subtotal_development, basis)
+    total = getattr(analysis.total_cost, basis)
+    land_dec, development_dec, total_dec = _value_dec(land), _value_dec(development), _value_dec(total)
     rule = f"land_plus_development_equals_total_{basis}"
     description = f"Land sub-total + development sub-total = total cost ({basis})"
 
-    if land is None or development is None or total is None:
+    if land_dec is None or development_dec is None or total_dec is None:
         return Check(rule=rule, description=description, status="inconclusive",
                      message="One or more operands were not extracted.")
-    expected = land + development
-    delta = total - expected
-    return Check(
+    expected = land_dec + development_dec
+    delta = total_dec - expected
+    message = (f"Printed total is {total_dec} but land + development gives "
+               f"{expected} (difference {delta}). {CAUSE_NOTE}")
+    check = Check(
         rule=rule, description=description,
         status="passed" if delta == 0 else "failed",
-        expected=str(expected), observed=str(total), delta=str(delta),
-        message=("Reconciles exactly." if delta == 0 else
-                 f"Printed total is {total} but land + development gives "
-                 f"{expected} (difference {delta}). {CAUSE_NOTE}"),
+        expected=str(expected), observed=str(total_dec), delta=str(delta),
+        message="Reconciles exactly." if delta == 0 else message,
     )
+    return _flag_if_failed(check, message, land, development, total)
 
 
 def _check_net_withdrawal(analysis: Form3Analysis) -> Check:
-    gross = _value_dec(analysis.gross_withdrawable)
-    withdrawn = _value_dec(analysis.amount_withdrawn)
-    net = _value_dec(analysis.net_withdrawable)
+    gross, withdrawn, net = (analysis.gross_withdrawable, analysis.amount_withdrawn,
+                             analysis.net_withdrawable)
+    gross_dec, withdrawn_dec, net_dec = _value_dec(gross), _value_dec(withdrawn), _value_dec(net)
     rule = "gross_minus_withdrawn_equals_net"
     description = "Gross withdrawable − already withdrawn = net withdrawable"
 
-    if gross is None or withdrawn is None or net is None:
+    if gross_dec is None or withdrawn_dec is None or net_dec is None:
         return Check(rule=rule, description=description, status="inconclusive",
                      message="One or more operands were not extracted.")
-    expected = gross - withdrawn
-    delta = net - expected
-    return Check(
+    expected = gross_dec - withdrawn_dec
+    delta = net_dec - expected
+    message = (f"Net read as {net_dec} but gross − withdrawn gives {expected} "
+               f"(difference {delta}). {CAUSE_NOTE}")
+    check = Check(
         rule=rule, description=description,
         status="passed" if delta == 0 else "failed",
-        expected=str(expected), observed=str(net), delta=str(delta),
-        message=("Reconciles exactly." if delta == 0 else
-                 f"Net read as {net} but gross − withdrawn gives {expected} "
-                 f"(difference {delta}). {CAUSE_NOTE}"),
+        expected=str(expected), observed=str(net_dec), delta=str(delta),
+        message="Reconciles exactly." if delta == 0 else message,
     )
+    return _flag_if_failed(check, message, gross, withdrawn, net)
 
 
 def _check_completion_ratio(analysis: Form3Analysis) -> Check:
-    incurred = _value_dec(analysis.total_cost.incurred)
-    estimated = _value_dec(analysis.total_cost.estimated)
-    printed = _value_dec(analysis.percent_completion)
+    incurred, estimated, printed = (analysis.total_cost.incurred, analysis.total_cost.estimated,
+                                    analysis.percent_completion)
+    incurred_dec, estimated_dec, printed_dec = _value_dec(incurred), _value_dec(estimated), _value_dec(printed)
     rule = "completion_ratio_matches_printed_percent"
     description = "Cost incurred / total estimated cost = printed completion %"
 
-    if incurred is None or estimated is None or printed is None or estimated == 0:
+    if incurred_dec is None or estimated_dec is None or printed_dec is None or estimated_dec == 0:
         return Check(rule=rule, description=description, status="inconclusive",
                      message="One or more operands were not extracted.")
-    computed = (incurred / estimated) * Decimal(100)
-    delta = computed - printed
+    computed = (incurred_dec / estimated_dec) * Decimal(100)
+    delta = computed - printed_dec
     within = abs(delta) <= PERCENT_TOLERANCE
-    return Check(
+    message = (f"Computed {round(computed, 2)}% differs from printed {printed_dec}% by "
+               f"{round(delta, 2)} percentage points — beyond the ±{PERCENT_TOLERANCE}% "
+               "allowance for a rounded figure.")
+    check = Check(
         rule=rule, description=description,
         status="passed" if within else "failed",
-        expected=str(round(computed, 3)), observed=str(printed), delta=str(round(delta, 3)),
-        message=(f"Computed {round(computed, 2)}% against printed {printed}%, within the "
-                 f"±{PERCENT_TOLERANCE}% rounding allowance."
-                 if within else
-                 f"Computed {round(computed, 2)}% differs from printed {printed}% by "
-                 f"{round(delta, 2)} percentage points — beyond the ±{PERCENT_TOLERANCE}% "
-                 "allowance for a rounded figure."),
+        expected=str(round(computed, 3)), observed=str(printed_dec), delta=str(round(delta, 3)),
+        message=(f"Computed {round(computed, 2)}% against printed {printed_dec}%, within the "
+                 f"±{PERCENT_TOLERANCE}% rounding allowance." if within else message),
     )
+    return _flag_if_failed(check, message, incurred, estimated, printed)
 
 
 def _check_receivables_against_reconciliation(analysis: Form3Analysis) -> Check:
     """Table C's balance total should equal the figure Table D cites from it."""
     rule = "table_c_balance_matches_reconciliation"
     description = "Sum of balance receivables (sold units) = figure cited in reconciliation"
-    cited = _value_dec(analysis.balance_receivables_sold)
+    cited_value = analysis.balance_receivables_sold
+    cited = _value_dec(cited_value)
     summed = _dec(analysis.sold_totals.balance)
 
     if cited is None or summed is None:
@@ -179,15 +172,16 @@ def _check_receivables_against_reconciliation(analysis: Form3Analysis) -> Check:
         )
 
     close = abs(delta) <= (abs(cited) * Decimal("0.01"))
-    return Check(
+    message = (f"Receivables total of {summed} differs from the {cited} carried into "
+               f"the reconciliation by {delta}. {CAUSE_NOTE}")
+    check = Check(
         rule=rule, description=description,
         status="passed" if close else "failed",
         expected=str(cited), observed=str(summed), delta=str(delta),
         message=("Row-level total corroborates the figure carried into the reconciliation."
-                 if close else
-                 f"Receivables total of {summed} differs from the {cited} carried into "
-                 f"the reconciliation by {delta}. {CAUSE_NOTE}"),
+                 if close else message),
     )
+    return _flag_if_failed(check, message, cited_value)
 
 
 def _check_unit_rows_internally(analysis: Form3Analysis) -> Optional[Check]:
@@ -196,6 +190,15 @@ def _check_unit_rows_internally(analysis: Form3Analysis) -> Optional[Check]:
     This is the best available evidence that values landed in the right
     columns, independent of any total: it tests each row against itself.
     A row read with its columns shifted almost never satisfies it.
+
+    Unlike the other checks, this one can't flag a single `Value` field
+    on the analysis — the suspect figures live inside individual
+    `UnitRow`s, which don't carry per-field Value/validation_errors
+    objects. The failure is instead surfaced at the check level (message
+    names how many rows failed) and via `UnitRow` data itself being
+    available for inspection; adding per-row Value wrapping is future
+    work, not done here to avoid a much larger schema change beyond
+    what this pass asked for.
     """
     rule = "unit_rows_consideration_equals_received_plus_balance"
     description = "Per-unit rows: consideration = received + balance"
@@ -238,19 +241,20 @@ def _check_unit_rows_internally(analysis: Form3Analysis) -> Optional[Check]:
 def _check_total_receivables(analysis: Form3Analysis) -> Check:
     rule = "sold_plus_unsold_equals_total_receivables"
     description = "Balance receivables (sold) + estimated unsold proceeds = total receivables"
-    sold = _value_dec(analysis.balance_receivables_sold)
-    unsold = _value_dec(analysis.estimated_unsold_proceeds)
-    total = _value_dec(analysis.estimated_total_receivables)
+    sold, unsold, total = (analysis.balance_receivables_sold, analysis.estimated_unsold_proceeds,
+                          analysis.estimated_total_receivables)
+    sold_dec, unsold_dec, total_dec = _value_dec(sold), _value_dec(unsold), _value_dec(total)
 
-    if sold is None or unsold is None or total is None:
+    if sold_dec is None or unsold_dec is None or total_dec is None:
         return Check(rule=rule, description=description, status="inconclusive",
                      message="One or more operands were not extracted.")
-    expected = sold + unsold
-    delta = total - expected
-    return Check(
+    expected = sold_dec + unsold_dec
+    delta = total_dec - expected
+    message = f"Printed total receivables differs from sold + unsold by {delta}."
+    check = Check(
         rule=rule, description=description,
         status="passed" if delta == 0 else "failed",
-        expected=str(expected), observed=str(total), delta=str(delta),
-        message=("Reconciles exactly." if delta == 0 else
-                 f"Printed total receivables differs from sold + unsold by {delta}."),
+        expected=str(expected), observed=str(total_dec), delta=str(delta),
+        message="Reconciles exactly." if delta == 0 else message,
     )
+    return _flag_if_failed(check, message, sold, unsold, total)

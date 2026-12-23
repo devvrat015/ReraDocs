@@ -284,3 +284,44 @@ def warnings_for_run(conn: sqlite3.Connection, run_id: int) -> list[sqlite3.Row]
 
 def all_runs(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
+
+
+def list_projects(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Distinct projects referenced by any ingested document.
+
+    Derived from `documents` rather than a separate projects table —
+    there isn't one; project identity here is exactly "what the
+    manifest/filename told us", same caveat as `project_name_from_manifest`
+    elsewhere.
+    """
+    return conn.execute(
+        """
+        SELECT project_id, project_name, COUNT(*) as document_count
+        FROM documents
+        WHERE project_id IS NOT NULL
+        GROUP BY project_id, project_name
+        ORDER BY project_name
+        """
+    ).fetchall()
+
+
+def documents_for_project(conn: sqlite3.Connection, project_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM documents WHERE project_id=? ORDER BY ingested_at DESC", (project_id,)
+    ).fetchall()
+
+
+def runs_for_document(conn: sqlite3.Connection, document_id: str) -> list[sqlite3.Row]:
+    """Every run (snapshot) for a document, newest first.
+
+    Reprocessing a document creates a new run row rather than overwriting
+    the previous one (see `create_run`), so this is the full snapshot
+    history DEV-28 asks for, not just the latest.
+    """
+    return conn.execute(
+        "SELECT * FROM runs WHERE document_id=? ORDER BY id DESC", (document_id,)
+    ).fetchall()
+
+
+def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()

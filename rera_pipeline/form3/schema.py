@@ -15,12 +15,32 @@ from typing import Any, Optional
 
 @dataclass
 class Value:
-    """One extracted value with its provenance."""
+    """One extracted value with its provenance.
+
+    `status` here is the internal vocabulary this package has used from
+    the start (`not_found` rather than `missing`). The public API layer
+    (`web/api.py`) translates to the DEV-28 contract's exact wording at
+    the serialization boundary rather than renaming it throughout this
+    module — hundreds of internal call sites already read `not_found`,
+    and the rename carries no benefit for them.
+    """
     amount: Optional[str] = None       # canonical decimal string, no separators
     raw_text: Optional[str] = None     # exactly as OCR read it
     page: Optional[int] = None
     confidence: Optional[float] = None
-    status: str = "not_found"          # found | not_found | ambiguous
+    status: str = "not_found"          # found | not_found | ambiguous | conflicting | invalid
+    # What in the source identified this as the right field — e.g. "Promoter"
+    # or a CostLine's own `.label`. This is the field's canonical name/role,
+    # not a transcription of the exact label text printed on the page (that
+    # finer-grained capture isn't plumbed through every extractor yet) —
+    # documented as such rather than overclaiming precision the data doesn't
+    # have.
+    source_label: Optional[str] = None
+    # Populated when a consistency check (validate.py) implicates this
+    # specific value — e.g. "fails gross - withdrawn = net by 700000".
+    # Mutated in place by validate.py, which holds direct references to
+    # the same Value objects living in the Form3Analysis tree.
+    validation_errors: list[str] = field(default_factory=list)
 
     @property
     def found(self) -> bool:
@@ -43,6 +63,17 @@ class Value:
         except (TypeError, ValueError):
             return None
 
+    def flag(self, message: str, downgrade_to: str = "ambiguous") -> None:
+        """Record a failed consistency check against this value.
+
+        Only downgrades a currently-`found` value — a value already
+        `not_found`/`ambiguous`/etc. keeps its existing status, since
+        there's nothing more confident to downgrade from.
+        """
+        self.validation_errors.append(message)
+        if self.status == "found":
+            self.status = downgrade_to
+
 
 @dataclass
 class CostLine:
@@ -60,14 +91,30 @@ class UnitRow:
     `granularity` records whether this row is a single flat or an
     aggregate over a building/floor range — the two real samples differ
     on this, and treating an aggregate as a unit would be wrong.
+
+    `consideration` is only ever populated for a *sold* row (the actual
+    agreement/allotment-letter price). `ready_reckoner_valuation` is only
+    ever populated for an *unsold* row (the government-rate estimate,
+    never an agreement price — nothing has been sold yet). These used to
+    share one field name; DEV-28 explicitly calls out conflating a sold
+    agreement value with an unsold ready-reckoner estimate as something
+    to avoid, and a shared field name risked exactly that the moment the
+    two lists were merged or exported together, even though the
+    extraction code itself always knew which list a row came from.
     """
     granularity: str                      # unit | aggregate | unknown
     wing: Optional[str] = None
     unit_number: Optional[str] = None
     carpet_area: Optional[str] = None
-    consideration: Optional[str] = None
-    received: Optional[str] = None
-    balance: Optional[str] = None
+    consideration: Optional[str] = None            # sold rows only: agreement value
+    received: Optional[str] = None                 # sold rows only
+    balance: Optional[str] = None                  # sold rows only
+    ready_reckoner_valuation: Optional[str] = None  # unsold rows only
+    # Not yet extracted by any pattern — declared rather than omitted, so
+    # the schema's shape matches what DEV-28 asks for and a consumer can
+    # tell "not supported yet" apart from "field doesn't exist".
+    landowner_allocation: Optional[str] = None
+    remarks: Optional[str] = None
     page: Optional[int] = None
     raw_cells: list[str] = field(default_factory=list)
 

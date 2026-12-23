@@ -745,8 +745,17 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
                  if _FLAT_RE.match(w.text.strip()) and w.text.strip() != area), None)
 
     if unsold:
-        consideration = normalize_amount(money[-1].text)
-        received = balance = None
+        # Distinct field from `consideration`: this is a ready-reckoner
+        # (government-rate) estimate, never an agreement price — nothing
+        # has sold yet for these rows. See UnitRow's docstring.
+        granularity = "unit" if (wing or unit) else "aggregate"
+        return UnitRow(
+            granularity=granularity, wing=wing,
+            unit_number=unit if granularity == "unit" else None,
+            carpet_area=area, ready_reckoner_valuation=normalize_amount(money[-1].text),
+            page=view.number,
+            raw_cells=[w.text for w in sorted(row.words, key=lambda w: w.x0)],
+        )
     elif len(money) >= 3:
         # A row carrying all three amounts is unambiguous — read them in
         # order. Column fitting adds nothing here and, on a sparse table

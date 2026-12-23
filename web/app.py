@@ -21,6 +21,9 @@ from rera_pipeline.pipeline import run_pipeline
 app = Flask(__name__)
 storage.init_db()
 
+from web.api import api as api_blueprint  # noqa: E402  (after sys.path insert above)
+app.register_blueprint(api_blueprint)
+
 
 @app.route("/")
 def index():
