@@ -297,3 +297,25 @@ def value_columns(rows: list[Row], min_members: int = 3) -> list[tuple[int, int]
         (int(min(c)) - 40, int(max(c)) + 40)
         for c in clusters if len(c) >= min_members
     ]
+
+
+def empty_band_ranges(
+    h_lines: list[int], words: list[Word], min_band_height: float
+) -> list[tuple[int, int]]:
+    """(top, bottom) bands between consecutive ruling lines with zero words.
+
+    A real ruled row tall enough to hold a line of text should contain
+    at least one recognized word; a band with none is the signature of
+    Tesseract's layout analysis dropping that row's text wholesale
+    (confirmed on a real document — see `ocr.ocr_region`), not of a
+    genuinely blank cell. A blank cell is typically much shorter than a
+    full text row, which `min_band_height` filters out, so this isn't
+    triggered by ordinary spacer rows.
+    """
+    gaps = []
+    for top, bottom in zip(h_lines, h_lines[1:]):
+        if bottom - top < min_band_height:
+            continue
+        if not any(top <= w.cy < bottom for w in words):
+            gaps.append((top, bottom))
+    return gaps

@@ -190,3 +190,44 @@ def preprocessed_page_array(img: Image.Image) -> np.ndarray:
     word coordinates live in the same pixel space.
     """
     return np.array(preprocess(img).convert("L"))
+
+
+def ocr_region(gray: np.ndarray, top: int, bottom: int,
+               left: int = 0, right: Optional[int] = None) -> list[Word]:
+    """Re-OCR one horizontal strip of an already-preprocessed page.
+
+    Exists to recover table rows Tesseract's own page-level layout
+    analysis drops entirely — confirmed on a real document: a ruled
+    table row with perfectly legible text (confirmed by eye, confirmed
+    unchanged by preprocessing) produced zero recognized words as part
+    of the full page, but came back cleanly at 88% confidence when the
+    identical pixels were cropped and OCR'd on their own. Full-page
+    recognition apparently mis-segmented that row out of any text block;
+    isolating it sidesteps whatever confused the segmentation.
+
+    Returned word coordinates are translated back into the full page's
+    coordinate space, so callers can merge them into the page's existing
+    word list without any special-casing.
+    """
+    right = right if right is not None else gray.shape[1]
+    top, bottom = max(0, int(top)), min(gray.shape[0], int(bottom))
+    left, right = max(0, int(left)), min(gray.shape[1], int(right))
+    # A sliver too thin to hold a glyph isn't worth asking Tesseract about,
+    # and leptonica logs a (harmless but noisy) C-level warning for a
+    # near-degenerate box rather than just returning nothing.
+    if bottom - top < 8 or right - left < 8:
+        return []
+    crop = gray[top:bottom, left:right]
+    if crop.size == 0:
+        return []
+
+    api = _get_api()
+    api.SetImage(Image.fromarray(crop))
+    api.Recognize()
+    words = _extract_words(api)
+    for w in words:
+        w.x0 += left
+        w.x1 += left
+        w.y0 += top
+        w.y1 += top
+    return words

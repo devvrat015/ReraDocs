@@ -7,11 +7,13 @@ from typing import Optional
 
 import numpy as np
 
+from .. import ocr
 from ..ocr import Word
 from . import labels as L
 from .grid import (
     NIL_RE, PERCENT_RE, Row, assign_to_columns, build_rows, detect_rules,
-    is_money, is_numeric, money_column_bounds, normalize_amount, rows_from_rules,
+    empty_band_ranges, is_money, is_numeric, money_column_bounds, normalize_amount,
+    rows_from_rules,
 )
 from .schema import CostLine, Form3Analysis, Section, UnitRow, Value
 from .validate import run_checks
@@ -44,14 +46,46 @@ class _PageView:
 
     def __init__(self, page: Page):
         self.page = page
-        self.rows: list[Row] = build_rows(page.words, page.gray) if page.words else []
+        self.recovered_rows = 0
+
+        heights = [w.y1 - w.y0 for w in page.words if w.y1 > w.y0]
+        self.line_height = float(np.median(heights)) if heights else 30.0
+
         self.bands: list[Row] = []
         if page.words and page.gray is not None:
             h_lines, _ = detect_rules(page.gray)
+            self._recover_dropped_rows(h_lines)
             self.bands = rows_from_rules(page.words, h_lines)
-        heights = [w.y1 - w.y0 for w in page.words if w.y1 > w.y0]
-        self.line_height = float(np.median(heights)) if heights else 30.0
+
+        self.rows: list[Row] = build_rows(page.words, page.gray) if page.words else []
         self.claimed: set[int] = set()
+
+    def _recover_dropped_rows(self, h_lines: list[int]) -> None:
+        """Re-OCR any ruled band Tesseract's full-page pass left empty.
+
+        Confirmed necessary on a real document (Montage's Form 3, row
+        "a" of its Land Cost table): the full-page OCR pass produced
+        zero words for a perfectly legible, normally-sized table row,
+        apparently mis-segmented out of any recognized text block. The
+        identical pixels, cropped and OCR'd alone, read correctly. This
+        is therefore checked for and repaired on every page with a
+        detected table grid, not just patched for this one document.
+        """
+        if self.page.gray is None:
+            return
+        gaps = empty_band_ranges(h_lines, self.page.words, min_band_height=0.6 * self.line_height)
+        for top, bottom in gaps:
+            recovered = ocr.ocr_region(self.page.gray, top, bottom)
+            if not recovered:
+                continue
+            self.page.words.extend(recovered)
+            self.recovered_rows += 1
+            # Text-based fallbacks (header sentences, label search) read
+            # `page.text`, not just the word list — appending keeps a
+            # recovered row visible to those too, even though it isn't
+            # woven back into the original line order.
+            recovered_text = " ".join(w.text for w in sorted(recovered, key=lambda w: w.x0))
+            self.page.text = f"{self.page.text}\n{recovered_text}"
 
     @property
     def number(self) -> int:
@@ -112,6 +146,16 @@ def analyse_form3(pages: list[Page], document_id: Optional[str] = None,
     if not views:
         analysis.warnings.append("No readable pages supplied to the Form 3 analyser.")
         return analysis
+
+    recovered = {v.number: v.recovered_rows for v in views if v.recovered_rows}
+    if recovered:
+        pages_desc = ", ".join(f"page {p} ({n} row{'s' if n != 1 else ''})" for p, n in recovered.items())
+        analysis.warnings.append(
+            f"Tesseract's full-page OCR produced zero text for some table rows that "
+            f"are legible on the page — {pages_desc}. Those rows were recovered by "
+            "re-reading just that region in isolation; values from them are included "
+            "normally but came from this recovery step, not the main OCR pass."
+        )
 
     _detect_sections(analysis, views)
     analysis.layout_style = _detect_layout(analysis, views)
