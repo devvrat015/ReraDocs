@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RERA Form 3 Studio</title>
+<style>
+  :root {
+    --bg: #f4f5f7;
+    --panel: #ffffff;
+    --border: #e2e4e9;
+    --text: #1a1d23;
+    --muted: #6b7280;
+    --accent: #2563eb;
+    --accent-ink: #ffffff;
+    --ok-bg: #ecfdf5;
+    --ok-border: #a7f3d0;
+    --ok-text: #065f46;
+    --warn-bg: #fffbeb;
+    --warn-border: #fde68a;
+    --warn-text: #92400e;
+    --muted-bg: #f3f4f6;
+    --muted-border: #e5e7eb;
+    --muted-text: #4b5563;
+    --error-bg: #fef2f2;
+    --error-border: #fecaca;
+    --error-text: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171c;
+      --panel: #1d2027;
+      --border: #2d313b;
+      --text: #e8e9ec;
+      --muted: #9199a8;
+      --accent: #3b82f6;
+      --accent-ink: #ffffff;
+      --ok-bg: #062e21;
+      --ok-border: #0e4a35;
+      --ok-text: #6ee7b7;
+      --warn-bg: #3a2d05;
+      --warn-border: #5c4608;
+      --warn-text: #fcd34d;
+      --muted-bg: #22252c;
+      --muted-border: #32363f;
+      --muted-text: #9ca3af;
+      --error-bg: #3a0d0d;
+      --error-border: #5c1515;
+      --error-text: #fca5a5;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  header a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 6px;
+  }
+  header a:hover { color: var(--text); border-color: var(--accent); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    gap: 16px;
+    padding: 16px;
+    max-width: 1300px;
+    margin: 0 auto;
+    align-items: start;
+  }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .panel + .panel { margin-top: 16px; }
+  .panel h2 {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin: 0 0 12px 0;
+  }
+
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input[type=text], input[type=file] {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+  }
+  details { margin-top: 8px; }
+  details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+
+  button {
+    cursor: pointer;
+    border: none;
+    border-radius: 6px;
+    padding: 9px 14px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); width: 100%; margin-top: 12px; }
+  .btn-primary:disabled { opacity: 0.6; cursor: wait; }
+  .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+
+  .upload-status { margin-top: 12px; font-size: 13px; }
+  .spinner {
+    display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid var(--border); border-top-color: var(--accent);
+    animation: spin 0.7s linear infinite; margin-right: 6px; vertical-align: -1px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .project-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .project-row:last-child { border-bottom: none; }
+  .project-row .name { font-weight: 600; }
+  .project-row .meta { color: var(--muted); font-size: 11px; }
+  .project-row button { padding: 4px 8px; font-size: 11px; }
+
+  /* Chat panel */
+  .chat-panel { display: flex; flex-direction: column; height: calc(100vh - 100px); min-height: 420px; }
+  .chat-log { flex: 1; overflow-y: auto; padding-right: 4px; }
+  .msg { max-width: 85%; margin-bottom: 14px; }
+  .msg.user { margin-left: auto; }
+  .bubble {
+    padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.5;
+    border: 1px solid var(--border); background: var(--muted-bg);
+  }
+  .msg.user .bubble { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .msg.answerable .bubble { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+  .msg.unreliable .bubble { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+  .msg.out_of_scope .bubble { background: var(--muted-bg); border-color: var(--muted-border); color: var(--muted-text); }
+  .msg.error .bubble { background: var(--error-bg); border-color: var(--error-border); color: var(--error-text); }
+  .mode-tag {
+    display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+    font-weight: 700; margin-bottom: 4px; opacity: 0.75;
+  }
+  .reason { font-size: 12px; margin-top: 6px; opacity: 0.85; }
+  .citations { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .citation {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 10px; font-size: 12px; color: var(--text);
+  }
+  .citation .top { display: flex; justify-content: space-between; font-weight: 600; }
+  .citation .bottom { color: var(--muted); margin-top: 2px; }
+  .qualifications { margin-top: 8px; font-size: 12px; }
+  .qualifications li { margin-bottom: 3px; }
+
+  .chat-input-row { display: flex; gap: 8px; margin-top: 12px; }
+  .chat-input-row input {
+    flex: 1; padding: 11px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 14px;
+  }
+  .chat-input-row button { padding: 0 18px; border-radius: 8px; background: var(--accent); color: var(--accent-ink); }
+  .chat-input-row button:disabled { opacity: 0.5; cursor: wait; }
+
+  .suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .suggestions button {
+    background: var(--muted-bg); color: var(--muted-text); border: 1px solid var(--border);
+    font-weight: 500; font-size: 11px; padding: 5px 10px; border-radius: 999px;
+  }
+  .suggestions button:hover { color: var(--text); border-color: var(--accent); }
+
+  .empty-hint { color: var(--muted); font-size: 13px; text-align: center; margin-top: 40px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>RERA Form 3 Studio</h1>
+    <div class="sub">Upload Form 3 filings and ask grounded questions about them</div>
+  </div>
+  <a href="/">&larr; Classic upload/browse UI</a>
+</header>
+
+<div class="layout">
+  <div>
+    <div class="panel">
+      <h2>Upload a document</h2>
+      <input type="file" id="pdfFile" accept="application/pdf">
+      <details>
+        <summary>Project details (optional)</summary>
+        <label for="projectId">Project ID</label>
+        <input type="text" id="projectId" placeholder="e.g. P52100027644">
+        <label for="projectName">Project name</label>
+        <input type="text" id="projectName" placeholder="e.g. Ganga Asmi">
+        <label for="docTypeHint">Document type hint</label>
+        <input type="text" id="docTypeHint" placeholder="e.g. form_3">
+      </details>
+      <button class="btn-primary" id="uploadBtn" onclick="uploadFile()">Upload &amp; process</button>
+      <div class="upload-status" id="uploadStatus"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Known projects</h2>
+      <div id="projectList"><span class="empty-hint" style="margin-top:0;">Loading…</span></div>
+    </div>
+  </div>
+
+  <div class="panel chat-panel">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <h2 style="margin:0;">Ask about Form 3 data</h2>
+      <div>
+        <label for="currentProject" style="display:inline; margin:0 6px 0 0;">Current project:</label>
+        <select id="currentProject" style="padding:5px 8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:12px;">
+          <option value="">(none — name a project in each question)</option>
+        </select>
+      </div>
+    </div>
+    <div class="chat-log" id="chatLog">
+      <div class="empty-hint">
+        Pick a current project above, then ask a bare question like
+        "Who is the promoter?" — or name a project directly in the
+        question at any time, e.g. "What is the percent completion of
+        Montage?"
+      </div>
+    </div>
+    <div class="suggestions" id="suggestions"></div>
+    <div class="chat-input-row">
+      <input type="text" id="chatInput" placeholder="Ask a question…" onkeydown="if(event.key==='Enter') sendChat();">
+      <button id="sendBtn" onclick="sendChat()">Ask</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const API = "/api";
+
+async function loadProjects() {
+  const el = document.getElementById("projectList");
+  const select = document.getElementById("currentProject");
+  try {
+    const res = await fetch(`${API}/projects`);
+    const data = await res.json();
+    if (!data.projects || data.projects.length === 0) {
+      el.innerHTML = '<span class="empty-hint" style="margin-top:0;">No documents uploaded yet.</span>';
+      return;
+    }
+    el.innerHTML = "";
+    const previousSelection = select.value;
+    select.innerHTML = '<option value="">(none — name a project in each question)</option>';
+    const suggestions = document.getElementById("suggestions");
+    suggestions.innerHTML = "";
+    data.projects.forEach((p, i) => {
+      const row = document.createElement("div");
+      row.className = "project-row";
+      row.innerHTML = `
+        <div>
+          <div class="name">${escapeHtml(p.project_name || p.project_id)}</div>
+          <div class="meta">${escapeHtml(p.project_id)} · ${p.document_count} doc(s)</div>
+        </div>
+        <button class="btn-ghost" onclick="selectCurrentProject('${escapeJs(p.project_id)}')">Use as current</button>
+      `;
+      el.appendChild(row);
+
+      const option = document.createElement("option");
+      option.value = p.project_id;
+      option.textContent = p.project_name || p.project_id;
+      select.appendChild(option);
+
+      if (i < 3 && p.project_name) {
+        const chip = document.createElement("button");
+        chip.textContent = `% completion of ${p.project_name}?`;
+        chip.onclick = () => { setQuestion(`What is the percent completion of ${p.project_name}?`); };
+        suggestions.appendChild(chip);
+      }
+    });
+    if ([...select.options].some(o => o.value === previousSelection)) {
+      select.value = previousSelection;
+    }
+    const rankChip = document.createElement("button");
+    rankChip.textContent = "Highest total cost incurred across projects?";
+    rankChip.onclick = () => setQuestion("Which project has the highest total cost incurred?");
+    suggestions.appendChild(rankChip);
+    const bareChip = document.createElement("button");
+    bareChip.textContent = "Who is the promoter? (uses current project)";
+    bareChip.onclick = () => setQuestion("Who is the promoter?");
+    suggestions.appendChild(bareChip);
+  } catch (e) {
+    el.innerHTML = '<span class="empty-hint" style="margin-top:0;">Could not load projects.</span>';
+  }
+}
+
+function selectCurrentProject(projectId) {
+  document.getElementById("currentProject").value = projectId;
+  document.getElementById("chatInput").focus();
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+function escapeJs(s) { return String(s ?? "").replace(/'/g, "\\'"); }
+
+function setQuestion(text) {
+  document.getElementById("chatInput").value = text;
+  document.getElementById("chatInput").focus();
+}
+async function uploadFile() {
+  const fileInput = document.getElementById("pdfFile");
+  const statusEl = document.getElementById("uploadStatus");
+  const btn = document.getElementById("uploadBtn");
+  if (!fileInput.files.length) {
+    statusEl.textContent = "Choose a PDF first.";
+    return;
+  }
+  const form = new FormData();
+  form.append("file", fileInput.files[0]);
+  const projectId = document.getElementById("projectId").value.trim();
+  const projectName = document.getElementById("projectName").value.trim();
+  const docTypeHint = document.getElementById("docTypeHint").value.trim();
+  if (projectId) form.append("project_id", projectId);
+  if (projectName) form.append("project_name", projectName);
+  if (docTypeHint) form.append("document_type_hint", docTypeHint);
+
+  btn.disabled = true;
+  statusEl.innerHTML = '<span class="spinner"></span>Processing… scanned PDFs can take a few minutes.';
+
+  try {
+    const res = await fetch(`${API}/form3`, { method: "POST", body: form });
+    const data = await res.json();
+    if (!res.ok || data.status !== "succeeded") {
+      statusEl.innerHTML = `<span style="color:var(--error-text)">Failed: ${escapeHtml(data.error || JSON.stringify(data))}</span>`;
+      return;
+    }
+    statusEl.innerHTML = `
+      Done — ${escapeHtml(data.filename)} (${data.page_count} pages, ${Math.round(data.total_time_ms)} ms).<br>
+      <a href="/documents/${data.document_id}/form3" target="_blank">View Form 3 report</a> ·
+      <a href="/documents/${data.document_id}" target="_blank">View raw OCR/fields</a>
+    `;
+    loadProjects();
+  } catch (e) {
+    statusEl.innerHTML = `<span style="color:var(--error-text)">Request failed: ${escapeHtml(String(e))}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function addMessage(role, html) {
+  const log = document.getElementById("chatLog");
+  const hint = log.querySelector(".empty-hint");
+  if (hint) hint.remove();
+  const div = document.createElement("div");
+  div.className = `msg ${role}`;
+  div.innerHTML = `<div class="bubble">${html}</div>`;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+  return div;
+}
+
+function renderCitations(citations) {
+  if (!citations || citations.length === 0) return "";
+  const rows = citations.map(c => `
+    <div class="citation">
+      <div class="top"><span>${escapeHtml(c.label)}</span><span>${escapeHtml(c.value ?? "—")}</span></div>
+      <div class="bottom">
+        ${escapeHtml(c.project_name || "")} · page ${c.source_page ?? "—"} ·
+        confidence ${c.confidence == null ? "not scored" : (c.confidence * 100).toFixed(0) + "%"} ·
+        ${escapeHtml(c.basis)}
+        ${c.snapshot_date ? " · as of " + escapeHtml(c.snapshot_date) : ""}
+      </div>
+    </div>
+  `).join("");
+  return `<div class="citations">${rows}</div>`;
+}
+
+function renderQualifications(qualifications) {
+  if (!qualifications || qualifications.length === 0) return "";
+  const items = qualifications.map(q => `<li>${escapeHtml(q)}</li>`).join("");
+  return `<ul class="qualifications">${items}</ul>`;
+}
+
+async function sendChat() {
+  const input = document.getElementById("chatInput");
+  const sendBtn = document.getElementById("sendBtn");
+  const question = input.value.trim();
+  if (!question) return;
+
+  addMessage("user", escapeHtml(question));
+  input.value = "";
+  sendBtn.disabled = true;
+  const thinking = addMessage("out_of_scope", '<span class="spinner"></span>Thinking…');
+
+  const projectId = document.getElementById("currentProject").value || null;
+
+  try {
+    const res = await fetch(`${API}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, project_id: projectId }),
+    });
+    const data = await res.json();
+    thinking.remove();
+
+    if (!res.ok) {
+      addMessage("error", escapeHtml(data.error || "Request failed."));
+      return;
+    }
+
+    if (data.mode === "answerable") {
+      addMessage("answerable", `
+        <span class="mode-tag">Answerable</span><br>
+        ${escapeHtml(data.answer)}
+        ${renderCitations(data.citations)}
+        ${renderQualifications(data.qualifications)}
+      `);
+    } else if (data.mode === "unreliable") {
+      addMessage("unreliable", `
+        <span class="mode-tag">Unreliable</span><br>
+        ${escapeHtml(data.message)}
+        <div class="reason">${escapeHtml(data.reason)}</div>
+      `);
+    } else {
+      addMessage("out_of_scope", `
+        <span class="mode-tag">Out of scope</span><br>
+        ${escapeHtml(data.message)}
+        <div class="reason">${escapeHtml(data.reason)}</div>
+      `);
+    }
+  } catch (e) {
+    thinking.remove();
+    addMessage("error", `Request failed: ${escapeHtml(String(e))}`);
+  } finally {
+    sendBtn.disabled = false;
+  }
+}
+
+loadProjects();
+</script>
+
+</body>
+</html>

@@ -86,9 +86,12 @@ def _check_cost_sum(analysis: Form3Analysis, basis: str) -> Check:
                f"{expected} (difference {delta}). {CAUSE_NOTE}")
     check = Check(
         rule=rule, description=description,
-        status="passed" if delta == 0 else "failed",
+        # Under a rupee is paise rounding: forms print whole-rupee sub-totals
+        # under a total that carries paise.
+        status="passed" if abs(delta) < 1 else "failed",
         expected=str(expected), observed=str(total_dec), delta=str(delta),
-        message="Reconciles exactly." if delta == 0 else message,
+        message=("Reconciles exactly." if delta == 0 else
+                 "Reconciles to the rupee." if abs(delta) < 1 else message),
     )
     return _flag_if_failed(check, message, land, development, total)
 

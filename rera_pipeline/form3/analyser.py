@@ -55,6 +55,7 @@ class _PageView:
         if page.words and page.gray is not None:
             h_lines, _ = detect_rules(page.gray)
             self._recover_dropped_rows(h_lines)
+            self._recover_partial_rows(h_lines)
             self.bands = rows_from_rules(page.words, h_lines)
 
         self.rows: list[Row] = build_rows(page.words, page.gray) if page.words else []
@@ -86,6 +87,73 @@ class _PageView:
             # woven back into the original line order.
             recovered_text = " ".join(w.text for w in sorted(recovered, key=lambda w: w.x0))
             self.page.text = f"{self.page.text}\n{recovered_text}"
+
+    def _recover_partial_rows(self, h_lines: list[int]) -> None:
+        """Re-OCR ruled bands that came back with a *hole* in them.
+
+        `_recover_dropped_rows` only repairs a band the full-page pass
+        left completely empty, but the same mis-segmentation also drops
+        individual cells from a row it otherwise read. On the dense
+        per-unit annexures this is the common case, not the rare one:
+        on Ganga Asmi's Table C the full-page pass returned rows like
+        ['WING-01', '75.69', '5,305,200', '3,115,753'] — the flat number
+        simply absent, though it is perfectly legible on the page. The
+        parser downstream is right to refuse to invent one, so the fix
+        has to put the missing token back into `page.words`.
+
+        A hole is detected geometrically, without needing vertical rules
+        (their detection is unreliable on these faint scans): a gap
+        between consecutive words wide enough to have held a cell. Such
+        a band is re-OCR'd on its own — a narrow strip segments far more
+        reliably than the whole page — and any genuinely new word is
+        merged in. Bands that read cleanly cost nothing.
+        """
+        if self.page.gray is None or len(h_lines) < 2:
+            return
+
+        widths = [w.x1 - w.x0 for w in self.page.words if w.x1 > w.x0]
+        if not widths:
+            return
+        min_gap = 2.5 * float(np.median(widths))
+
+        for top, bottom in zip(h_lines, h_lines[1:]):
+            if bottom - top < 0.6 * self.line_height:
+                continue
+            band = sorted(
+                (w for w in self.page.words if top <= w.cy < bottom),
+                key=lambda w: w.x0,
+            )
+            if not band:
+                continue  # already handled by _recover_dropped_rows
+            if not any(b.x0 - a.x1 > min_gap for a, b in zip(band, band[1:])):
+                continue
+
+            recovered = ocr.ocr_region(self.page.gray, top, bottom)
+            added = [w for w in recovered if not self._overlaps_existing(w, band)]
+            if added:
+                self.page.words.extend(added)
+                self.recovered_rows += 1
+
+    @staticmethod
+    def _overlaps_existing(word: Word, existing: list[Word]) -> bool:
+        """True when `word` re-reads a word the page already has.
+
+        Compared by box overlap rather than text, so a cell the second
+        pass read differently (a correction, not a new cell) doesn't get
+        added alongside the original and duplicate the row's content.
+        """
+        for other in existing:
+            overlap_x = min(word.x1, other.x1) - max(word.x0, other.x0)
+            overlap_y = min(word.y1, other.y1) - max(word.y0, other.y0)
+            if overlap_x <= 0 or overlap_y <= 0:
+                continue
+            smaller = min(
+                (word.x1 - word.x0) * (word.y1 - word.y0),
+                (other.x1 - other.x0) * (other.y1 - other.y0),
+            )
+            if smaller > 0 and (overlap_x * overlap_y) / smaller > 0.5:
+                return True
+        return False
 
     @property
     def number(self) -> int:
@@ -282,6 +350,20 @@ def _extract_header(analysis: Form3Analysis, views: list[_PageView]) -> None:
 
     _extract_header_from_compliance_sentence(analysis, views)
 
+    first = views[0]
+    match = re.search(r"Office\s+Address\s*[:\-]\s*(.{10,200})", first.page.text, re.IGNORECASE)
+    if match:
+        analysis.ca_office_address = Value(
+            raw_text=match.group(1).strip(" ,.|"), page=first.number,
+            confidence=first.confidence, status="found")
+    if analysis.project_name.status != "found":
+        match = re.search(r"^.{3,80}?(?:LIMITED|LTD\.?|LLP)\s*:\s*([A-Z0-9][^\n]{1,60})$",
+                          first.page.text, re.MULTILINE)
+        if match:
+            analysis.project_name = Value(
+                raw_text=match.group(1).strip(" ,.|_"), page=first.number,
+                confidence=first.confidence, status="found")
+
 
 def _flatten(text: str) -> str:
     """Single newlines -> space, paragraph breaks -> ".".
@@ -398,9 +480,18 @@ def _fill_cost_line(line: CostLine, views: list[_PageView], pattern: re.Pattern,
                                      reach_factor=reach_factor) or Value()
         return
 
-    # Merged layout: the same row carries both columns, left-to-right.
+    # Merged layout: the same row carries both columns. Where the page's
+    # column positions are known, place each value by column -- reading
+    # them left-to-right files a lone incurred figure as the estimate.
     for view in views:
+        columns = _cost_columns(view)
         for _, row in view.find_rows(pattern, skip_claimed=False):
+            placed = _values_by_column(view, row, pattern, columns) if columns else None
+            if placed:
+                line.estimated, line.incurred = placed
+                return
+            if columns:
+                continue
             values = _row_values(view, row, pattern, reach_factor=reach_factor)
             if not values:
                 continue
@@ -408,6 +499,44 @@ def _fill_cost_line(line: CostLine, views: list[_PageView], pattern: re.Pattern,
             if len(values) > 1:
                 line.incurred = values[1]
             return
+
+
+def _cost_columns(view: _PageView) -> Optional[tuple[float, float]]:
+    """x-centres of the Estimated and Incurred columns, from a sub-total row."""
+    for pattern in (L.SUBTOTAL_LAND, L.SUBTOTAL_DEVELOPMENT):
+        for _, row in view.find_rows(pattern, skip_claimed=False):
+            band = view.band_for(row)
+            amounts = sorted((w for w in (band or row).words if is_money(w.text)),
+                             key=lambda w: w.cx)
+            if len(amounts) == 2:
+                return amounts[0].cx, amounts[1].cx
+    return None
+
+
+def _values_by_column(view: _PageView, row: Row, label_pattern: re.Pattern,
+                      columns: tuple[float, float]) -> Optional[tuple[Value, Value]]:
+    """(estimated, incurred) from the label's ruled row, by column position.
+
+    Inside a known amount column an ungrouped figure ("60000000", "0")
+    is unambiguously an amount, so it is accepted here.
+    """
+    band = view.band_for(row)
+    if band is None:
+        return None
+    half = abs(columns[1] - columns[0]) / 2
+    label_x = _label_end_x(row, label_pattern)
+    found: list[Value] = []
+    for centre in columns:
+        cell = [w for w in band.words
+                if abs(w.cx - centre) < half and w.x1 > label_x
+                and (is_money(w.text) or is_numeric(w.text))]
+        if not cell:
+            found.append(Value())
+            continue
+        word = max(cell, key=lambda w: len(w.text))
+        found.append(Value(amount=normalize_amount(word.text), raw_text=word.text.strip(),
+                           page=view.number, confidence=word.confidence, status="found"))
+    return (found[0], found[1]) if any(v.status == "found" for v in found) else None
 
 
 def _label_end_x(row: Row, label_pattern: re.Pattern) -> float:
@@ -519,7 +648,8 @@ def _flag_duplicate_amounts(analysis: Form3Analysis) -> None:
         seen: dict[str, list[CostLine]] = {}
         for line in analysis.cost_lines:
             value = getattr(line, basis)
-            if value.found and value.amount:
+            # The permitted cost is "lower of (i) and (ii)", so it repeats one by design.
+            if value.found and value.amount and line.key != "construction_permitted":
                 seen.setdefault(value.amount, []).append(line)
         for amount, lines in seen.items():
             if len(lines) < 2:
@@ -612,6 +742,11 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
         # balance triple of the sold table.
         analysis.unsold_rows = _rows_between(views, unsold_start, end,
                                              min_money=1, unsold=True)
+        total = _printed_total_row(views, unsold_start, end, count=1)
+        if total:
+            analysis.unsold_totals = total
+        for view in views:
+            analysis.ready_reckoner_rates += _floor_rates(view)
         for view in views:
             if analysis.unsold_ready_reckoner_rate.status == "found":
                 break
@@ -625,6 +760,19 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
             analysis.sold_totals_source = "row_sum"
 
     _warn_if_rows_incomplete(analysis)
+
+
+def _floor_rates(view: _PageView) -> list[dict]:
+    """Ready-reckoner rates quoted per floor band ("5th to 10th floor Rs. 71106").
+
+    The gap before the figure is left loose because OCR often mangles "Rs."."""
+    ordinal = r"[0-9S]{1,2}\s*(?:st|nd|rd|th)"  # OCR reads "5th" as "Sth"
+    pattern = rf"({ordinal})\s+to\s+({ordinal})\s+floor[^\n]{{0,8}}?\b([0-9][0-9,]{{3,}})"
+    return [
+        {"floors": f"{low} to {high}".replace("S", "5"), "rate": rate.replace(",", ""),
+         "page": view.number}
+        for low, high, rate in re.findall(pattern, view.page.text, re.IGNORECASE)
+    ]
 
 
 def _warn_if_rows_incomplete(analysis: Form3Analysis) -> None:
@@ -685,7 +833,7 @@ def _rows_between(views: list[_PageView], start: _Anchor, end: Optional[_Anchor]
 
 
 def _printed_total_row(views: list[_PageView], start: _Anchor,
-                       end: Optional[_Anchor]) -> Optional[UnitRow]:
+                       end: Optional[_Anchor], count: int = 3) -> Optional[UnitRow]:
     """The table's own TOTAL row, preferred over summing OCR'd rows.
 
     On a table of several hundred rows, OCR will drop or garble some;
@@ -699,22 +847,88 @@ def _printed_total_row(views: list[_PageView], start: _Anchor,
                 continue
             if not re.search(r"\bTOTAL\b", row.text, re.IGNORECASE):
                 continue
-            amounts = [normalize_amount(w.text) for w in row.money_words()]
-            amounts = [a for a in amounts if a]
-            if len(amounts) < 3:
+            numbers = [normalize_amount(w.text)
+                       for w in sorted(row.words, key=lambda w: w.x0)
+                       if is_money(w.text) or is_numeric(w.text)]
+            numbers = [n for n in numbers if n]
+            amounts = [n for n in numbers if float(n) >= 100000]
+            if len(amounts) < count:
                 continue
-            return UnitRow(
-                granularity="aggregate", consideration=amounts[-3],
-                received=amounts[-2], balance=amounts[-1], page=view.number,
+            # The area total is whatever smaller figure precedes the amounts.
+            areas = [n for n in numbers[:numbers.index(amounts[-count])]
+                     if 0 < float(n) < 100000]
+            total = UnitRow(
+                granularity="aggregate", carpet_area=areas[-1] if areas else None,
+                page=view.number,
                 raw_cells=[w.text for w in sorted(row.words, key=lambda w: w.x0)],
             )
+            if count == 1:
+                total.ready_reckoner_valuation = amounts[-1]
+            else:
+                total.consideration, total.received, total.balance = amounts[-3:]
+            return total
     return None
 
 
 # ASCII-only digits: "\d" also matches Devanagari numerals, which appear
 # throughout the Marathi pages and are never flat numbers here.
-_WING_RE = re.compile(r"^WING[\s\-]*0?[0-9]+$", re.IGNORECASE)
-_FLAT_RE = re.compile(r"^[0-9]{3,4}[A-Z]?$")
+# The wing number tolerates the letter-for-digit confusions OCR makes on
+# these scans — "WING-0L", "wing-o1" and "WlNG-01" all appear in the real
+# documents for "WING-01". This matters beyond just reading the wing: the
+# wing cell is the anchor that locates the flat-number column
+# (`_unit_number_from`), so an unrecognized wing costs the flat number too.
+_WING_RE = re.compile(r"^W[I1L]NG[\s\-]*[0-9OoIlL]{1,3}$", re.IGNORECASE)
+# An optional leading letter is the wing, as in "A0401".
+_FLAT_RE = re.compile(r"^(?:[A-Z]-?)?[0-9]{3,4}[A-Z]?$")
+
+
+def _serial_from(identity: list[Word], wing_word: Optional[Word],
+                 unit: Optional[str]) -> Optional[str]:
+    """The row's S.NO: a 1-3 digit token left of both the wing and flat cells."""
+    anchors = [w.x0 for w in identity
+               if re.sub(r"^([A-Z])O", r"\g<1>0", w.text.strip(" |[](){}.")) == unit]
+    if wing_word is not None:
+        anchors.append(wing_word.x0)
+    if not anchors:
+        return None
+    for word in identity:
+        text = word.text.strip(" |[](){}.~_-")
+        if word.x1 <= min(anchors) and re.fullmatch(r"[0-9]{1,3}", text):
+            return text
+    return None
+
+
+def _unit_number_from(identity: list[Word], wing_word: Optional[Word],
+                      area: Optional[str]) -> Optional[str]:
+    """The flat number among a row's identity words, located by column.
+
+    Taking simply the first match is wrong on this layout, whose columns
+    run S.NO | WING | FLAT NO | CARPET AREA: once the serial column is
+    read (which it now usually is, since partial-band recovery), a
+    3-4 digit serial from a row numbered 100+ sits to the *left* of the
+    flat number and would be picked in its place — flat "134" for what
+    is really serial 134. Serials below 100 never collided, which is why
+    this only surfaces on the longer tables.
+
+    So the flat number is taken as the first candidate to the right of
+    the wing cell. With no wing cell to anchor to, the last candidate is
+    used instead: a stray match that far right is likelier to be the
+    flat number than the serial, which is always leftmost.
+    """
+    # "BO802" is "B0802": a letter O can't be part of the number itself.
+    numbered = [(w, re.sub(r"^([A-Z])O", r"\g<1>0", w.text.strip())) for w in identity]
+    candidates = [
+        (w, text) for w, text in numbered
+        if _FLAT_RE.match(text) and text != area
+    ]
+    if not candidates:
+        return None
+    if wing_word is not None:
+        right_of_wing = [text for w, text in candidates if w.x0 >= wing_word.x1]
+        if right_of_wing:
+            return right_of_wing[0]
+        return None  # every candidate is left of the wing — all serials
+    return candidates[-1][1]
 
 
 def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
@@ -737,12 +951,13 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
     first_money_x = min((w.x0 for w in money), default=float("inf"))
     identity = [w for w in sorted(row.words, key=lambda w: w.x0) if w.x1 <= first_money_x]
 
-    wing = next((w.text.upper() for w in identity if _WING_RE.match(w.text.strip())), None)
+    wing_word = next((w for w in identity if _WING_RE.match(w.text.strip())), None)
+    wing = wing_word.text.upper() if wing_word else None
     area = next((w.text for w in identity
                  if is_numeric(w.text) and not is_money(w.text)
                  and "." in w.text and len(w.text) <= 8), None)
-    unit = next((w.text.strip() for w in identity
-                 if _FLAT_RE.match(w.text.strip()) and w.text.strip() != area), None)
+    unit = _unit_number_from(identity, wing_word, area)
+    serial = _serial_from(identity, wing_word, unit)
 
     if unsold:
         # Distinct field from `consideration`: this is a ready-reckoner
@@ -750,7 +965,7 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
         # has sold yet for these rows. See UnitRow's docstring.
         granularity = "unit" if (wing or unit) else "aggregate"
         return UnitRow(
-            granularity=granularity, wing=wing,
+            granularity=granularity, serial_no=serial, wing=wing,
             unit_number=unit if granularity == "unit" else None,
             carpet_area=area, ready_reckoner_valuation=normalize_amount(money[-1].text),
             page=view.number,
@@ -783,7 +998,7 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
 
     granularity = "unit" if (wing or unit) else "aggregate"
     return UnitRow(
-        granularity=granularity, wing=wing,
+        granularity=granularity, serial_no=serial, wing=wing,
         unit_number=unit if granularity == "unit" else None,
         carpet_area=area, consideration=consideration, received=received,
         balance=balance, page=view.number,
@@ -915,6 +1130,14 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
             if match:
                 analysis.ca_membership_no = Value(raw_text=match.group(1), page=view.number,
                                                   confidence=view.confidence, status="found")
+        if analysis.ca_name.status != "found":
+            # The signatory's name sits on the line(s) just above the membership number.
+            match = re.search(
+                r"\b(CA\.?[ \t]+[A-Z][A-Za-z.]*(?:[ \t]+[A-Z][A-Za-z.]*){1,3})[^\n]*\n"
+                r"(?:[^\n]*\n){0,2}?[^\n]*Membership", text)
+            if match:
+                analysis.ca_name = Value(raw_text=match.group(1), page=view.number,
+                                         confidence=view.confidence, status="found")
         if analysis.ca_udin.status != "found":
             match = L.UDIN_RE.search(text)
             if match:

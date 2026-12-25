@@ -90,13 +90,14 @@
       <td>{{ money(a.sold_totals.balance) }}</td>
     </tr>
   </table>
+  {% if a.sold_totals.carpet_area %}<p>Sold total carpet area: {{ a.sold_totals.carpet_area }}</p>{% endif %}
   <p class="muted">{{ a.sold_rows|length }} sold rows and {{ a.unsold_rows|length }} unsold rows read from the annexure.</p>
 
   {% if a.sold_rows %}
   <table>
-    <tr><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Consideration</th><th>Received</th><th>Balance</th><th>Page</th></tr>
+    <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Consideration</th><th>Received</th><th>Balance</th><th>Page</th></tr>
     {% for r in a.sold_rows[:40] %}
-    <tr><td>{{ r.wing or '&mdash;'|safe }}</td><td>{{ r.unit_number or '&mdash;'|safe }}</td>
+    <tr><td>{{ r.get('serial_no') or '&mdash;'|safe }}</td><td>{{ r.wing or '&mdash;'|safe }}</td><td>{{ r.unit_number or '&mdash;'|safe }}</td>
         <td>{{ r.carpet_area or '&mdash;'|safe }}</td><td>{{ money(r.consideration) }}</td>
         <td>{{ money(r.received) }}</td><td>{{ money(r.balance) }}</td><td>{{ r.page }}</td></tr>
     {% endfor %}
@@ -104,6 +105,29 @@
   {% if a.sold_rows|length > 40 %}<p class="muted">Showing the first 40 of {{ a.sold_rows|length }}.</p>{% endif %}
   {% endif %}
 </div>
+
+{% if a.unsold_rows %}
+<div class="card">
+  <h2>Unsold inventory</h2>
+  {% for r in a.get('ready_reckoner_rates', []) %}
+  <p>Ready reckoner rate, {{ r.floors }} floor: <strong>{{ money(r.rate) }}</strong></p>
+  {% endfor %}
+  <table>
+    <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Ready reckoner value</th><th>Page</th></tr>
+    {% for r in a.unsold_rows[:80] %}
+    <tr><td>{{ r.get('serial_no') or '&mdash;'|safe }}</td><td>{{ r.wing or '&mdash;'|safe }}</td>
+        <td>{{ r.unit_number or '&mdash;'|safe }}</td><td>{{ r.carpet_area or '&mdash;'|safe }}</td>
+        <td>{{ money(r.ready_reckoner_valuation) }}</td><td>{{ r.page }}</td></tr>
+    {% endfor %}
+    {% set t = a.get('unsold_totals') %}
+    {% if t %}
+    <tr><th colspan="3">Printed total</th><th>{{ t.carpet_area or '&mdash;'|safe }}</th>
+        <th>{{ money(t.ready_reckoner_valuation) }}</th><th>{{ t.page or '' }}</th></tr>
+    {% endif %}
+  </table>
+  {% if a.unsold_rows|length > 80 %}<p class="muted">Showing the first 80 of {{ a.unsold_rows|length }}.</p>{% endif %}
+</div>
+{% endif %}
 
 <div class="card">
   <h2>Reconciliation, bank account and finance</h2>
@@ -132,6 +156,7 @@
 <div class="card">
   <h2>Certifying accountant</h2>
   <table>
+    <tr><th>Signatory</th><td>{{ val(a.ca_name) }}</td><th>Office address</th><td>{{ val(a.get('ca_office_address', {})) }}</td></tr>
     <tr><th>Firm</th><td>{{ val(a.ca_firm) }}</td><th>Membership no.</th><td>{{ val(a.ca_membership_no) }}</td></tr>
     <tr><th>FRN</th><td>{{ val(a.ca_frn) }}</td><th>UDIN</th><td>{{ val(a.ca_udin) }}</td></tr>
     <tr><th>Signed on</th><td>{{ val(a.certificate_date) }}</td><th>Place</th><td>{{ val(a.certificate_place) }}</td></tr>

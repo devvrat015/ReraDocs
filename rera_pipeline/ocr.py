@@ -24,6 +24,7 @@ from tesserocr import RIL, iterate_level
 from . import config
 
 _API: Optional["tesserocr.PyTessBaseAPI"] = None
+_CELL_API: Optional["tesserocr.PyTessBaseAPI"] = None
 
 
 class OcrNotAvailable(RuntimeError):
@@ -58,23 +59,114 @@ def available_languages() -> list[str]:
 def preprocess(img: Image.Image) -> Image.Image:
     """Grayscale + Otsu binarization + bounded deskew (<= 5 degrees).
 
-    Deliberately conservative: DEV-4's extraction-methods-and-risks.md
-    warns that aggressive line removal/thresholding can erase Devanagari
-    strokes, strikeouts and decimal points. This only binarizes and
-    straightens near-upright scans; it does not attempt table-line
-    removal, denoising or upscaling.
+    The binarized page is what ruling-line detection works on. It is *not*
+    what gets recognized: see `ocr_image`.
     """
-    arr = np.array(img.convert("L"))
-    _, binarized = cv2.threshold(arr, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return Image.fromarray(_page_arrays(img)[1])
+
+
+def _page_arrays(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    """(grayscale, binarized) page, deskewed identically so coordinates match."""
+    gray = np.array(img.convert("L"))
+    _, binarized = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     angle = _estimate_skew(binarized)
     if 0.1 < abs(angle) <= 5.0:
         h, w = binarized.shape
         matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
-        binarized = cv2.warpAffine(
-            binarized, matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        gray, binarized = (
+            cv2.warpAffine(a, matrix, (w, h), flags=cv2.INTER_CUBIC,
+                           borderMode=cv2.BORDER_REPLICATE)
+            for a in (gray, binarized)
         )
-    return Image.fromarray(binarized)
+    return gray, binarized
+
+
+# Full-page pass: anything lighter than this is paper, not ink.
+_PAPER_LEVEL = 225
+# Cells are recognized smaller than rendered (300 DPI -> ~210): the source
+# scans are ~150 DPI, and the upscaled glyph edges cost digits.
+_CELL_SCALE = 0.7
+
+
+def _rule_mask(binarized: np.ndarray) -> np.ndarray:
+    """Pixels belonging to table rules (long straight runs only)."""
+    ink = cv2.bitwise_not(binarized)
+    runs = [
+        cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, size))
+        for size in ((60, 1), (1, 60))
+    ]
+    return cv2.dilate(cv2.bitwise_or(*runs), np.ones((3, 3), np.uint8))
+
+
+def _table_cells(rules: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """(x, y, w, h) of every area fully enclosed by rules and cell-sized."""
+    grid = cv2.dilate(rules, np.ones((3, 3), np.uint8))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(cv2.bitwise_not(grid), connectivity=4)
+    height, width = rules.shape
+    # Rectangular areas only: an L-shaped or ragged region's bounding box
+    # takes in its neighbours' text, which then gets read twice.
+    return [
+        (int(x), int(y), int(w), int(h)) for x, y, w, h, area in stats[1:count]
+        if 25 <= h <= height // 3 and 25 <= w <= width * 0.9 and area >= 0.85 * w * h
+    ]
+
+
+def _get_cell_api() -> "tesserocr.PyTessBaseAPI":
+    # English only: with `mar` loaded, table digits come back as Devanagari.
+    global _CELL_API
+    if _CELL_API is None:
+        _CELL_API = tesserocr.PyTessBaseAPI(
+            path=_tessdata_dir(), lang="eng", psm=tesserocr.PSM.SINGLE_BLOCK
+        )
+    return _CELL_API
+
+
+def _read_cells(clean: np.ndarray, cells: list[tuple[int, int, int, int]]) -> list["Word"]:
+    """Recognize each table cell on its own, in page coordinates."""
+    words: list[Word] = []
+    pad = 20
+    for x, y, w, h in cells:
+        crop = clean[y:y + h, x:x + w]
+        if (crop < 200).sum() < 30:
+            continue  # blank cell
+        crop = cv2.resize(crop, None, fx=_CELL_SCALE, fy=_CELL_SCALE, interpolation=cv2.INTER_CUBIC)
+        crop = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+        api = _get_cell_api()
+        api.SetImage(Image.fromarray(crop))
+        api.Recognize()
+        for word in _extract_words(api):
+            if word.confidence < 10:
+                continue
+            word.x0, word.x1 = (int((v - pad) / _CELL_SCALE) + x for v in (word.x0, word.x1))
+            word.y0, word.y1 = (int((v - pad) / _CELL_SCALE) + y for v in (word.y0, word.y1))
+            words.append(word)
+    return words
+
+
+def _overlaps(a: "Word", b: "Word") -> bool:
+    w = min(a.x1, b.x1) - max(a.x0, b.x0)
+    h = min(a.y1, b.y1) - max(a.y0, b.y0)
+    if w <= 0 or h <= 0:
+        return False
+    smaller = min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0))
+    return smaller > 0 and w * h > 0.3 * smaller
+
+
+def _text_from_words(words: list["Word"]) -> str:
+    """Flat page text, one visual line per line, left to right."""
+    if not words:
+        return ""
+    # The page's typical height, not the word's own: one tall stamp or
+    # signature "word" would otherwise weld neighbouring lines together.
+    reach = 0.6 * float(np.median([w.y1 - w.y0 for w in words]))
+    lines: list[list[Word]] = []
+    for word in sorted(words, key=lambda w: w.cy):
+        if lines and abs(word.cy - sum(w.cy for w in lines[-1]) / len(lines[-1])) <= reach:
+            lines[-1].append(word)
+        else:
+            lines.append([word])
+    return "\n".join(" ".join(w.text for w in sorted(line, key=lambda w: w.x0)) for line in lines)
 
 
 def _estimate_skew(binary_arr: np.ndarray) -> float:
@@ -131,35 +223,40 @@ class OcrResult:
     preprocessed: bool = True
 
 
-def ocr_image(img: Image.Image, preprocess_image: bool = True) -> OcrResult:
+def ocr_image(img: Image.Image) -> OcrResult:
     """Run Tesseract OCR on a single rendered page image.
 
-    Word boxes come from the same single Recognize() pass as the flat
-    text, so capturing geometry costs nothing extra. The flat text's
-    reading order is unreliable on multi-column layouts (Tesseract can
-    emit a two-column table's lines out of visual order); the word boxes
-    are what the Form 3 analyser uses to rebuild rows correctly.
+    Three things matter on these scans, each measured against values read
+    off the page by eye (24K Atria: 126 of 187 found without them, 185
+    with):
+      * grayscale, not binarized -- one global threshold erases faint print;
+      * table rules erased -- left in, they swallow whole cells;
+      * each ruled cell also read on its own, so Tesseract's page layout
+        analysis cannot skip it.
+    Cell readings win; the full-page pass supplies everything outside the
+    grid and anything a cell reading lacked.
     """
-    api = _get_api()
     t0 = time.perf_counter()
-    work_img = preprocess(img) if preprocess_image else img
-    api.SetImage(work_img)
+    gray, binarized = _page_arrays(img)
+    rules = _rule_mask(binarized)
+    clean = gray.copy()
+    clean[rules > 0] = 255
+
+    api = _get_api()
+    api.SetImage(Image.fromarray(np.where(clean < _PAPER_LEVEL, clean, 255).astype(np.uint8)))
     api.Recognize()
-    text = api.GetUTF8Text() or ""
-    mean_conf = float(api.MeanTextConf())
-    try:
-        word_confs = list(api.AllWordConfidences())
-    except Exception:
-        word_confs = []
-    words = _extract_words(api)
-    dt_ms = (time.perf_counter() - t0) * 1000
+    page_words = _extract_words(api)
+
+    words = _read_cells(clean, _table_cells(rules))
+    words += [w for w in page_words if not any(_overlaps(w, c) for c in words)]
+
+    confidences = [int(w.confidence) for w in words]
     return OcrResult(
-        text=text,
-        mean_confidence=mean_conf,
-        word_confidences=word_confs,
+        text=_text_from_words(words),
+        mean_confidence=float(np.mean(confidences)) if confidences else 0.0,
+        word_confidences=confidences,
         words=words,
-        processing_ms=dt_ms,
-        preprocessed=preprocess_image,
+        processing_ms=(time.perf_counter() - t0) * 1000,
     )
 
 

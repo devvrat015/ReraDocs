@@ -137,6 +137,8 @@ DEVELOPMENT_COST_LINES = [
     ("construction_books", "Construction cost as per books, verified by CA",
      _any("Actual Cost of construction", "Actual Cost of constructionincurred",
           "as per the books of accounts as verified")),
+    ("construction_permitted", "Permitted construction cost (lower of certified and books)",
+     _any("Permitted Cost of Construction")),
     ("additional_items", "Additional items not in estimated cost",
      _any("additional items not included")),
     ("onsite_development", "On-site development expenditure (excl. construction)",
@@ -213,7 +215,7 @@ BANK_FIELDS = [
 
 # --- CA sign-off ---------------------------------------------------------
 FRN_RE = re.compile(r"F\.?\s?R\.?\s?No\.?\s*[:\-]?\s*([0-9]{5,6}[A-Z]?)", re.IGNORECASE)
-MEMBERSHIP_RE = re.compile(r"M\.?\s?(?:No|Number)\.?\s*[:\-]?\s*([0-9]{5,7})", re.IGNORECASE)
+MEMBERSHIP_RE = re.compile(r"(?:Membership\s+(?:No|Number)|M\.?\s?(?:No|Number))\.?\s*[:\-]?\s*([0-9]{5,7})", re.IGNORECASE)
 UDIN_RE = re.compile(r"UDIN\s*[:\-]?\s*([0-9A-Z]{15,22})", re.IGNORECASE)
 CA_FIRM_RE = re.compile(r"chartered\s+account", re.IGNORECASE)
 DATE_RE = re.compile(r"\b([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})\b")
@@ -235,7 +237,8 @@ SECTION_ANCHORS = [
      _any("Unsold Inventory Valuation")),
     ("reconciliation", "Balance cost vs receivables (Table D)",
      _any("Table D", "Comparison between Balance Cost",
-          "ADDITIONAL INFORMATION FOR ONGOING PROJECT")),
+          "ADDITIONAL INFORMATION FOR ONGOING PROJECT",
+                       "(ADDITIONAL INFORMATION")),
     ("bank_account", "Designated bank account details (Table E)",
      _any("Table E", "Designated Bank Account")),
     ("means_of_finance", "Means of finance (Table F)",

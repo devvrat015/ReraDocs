@@ -28,10 +28,11 @@ from ..ocr import Word
 
 # Money as printed in these documents: Indian or international grouping,
 # optional trailing "/-", optional decimals. At least one separator so
-# serial numbers and page numbers don't register as amounts.
-MONEY_RE = re.compile(r"^\(?\s*(?:Rs\.?\s*)?[0-9]{1,3}(?:,[0-9]{2,3}){1,5}(?:\.[0-9]{1,2})?\s*/?-?\s*\)?$")
+# serial numbers and page numbers don't register as amounts -- or, for an
+# amount printed ungrouped, five or more digits with paise.
+MONEY_RE = re.compile(r"^\(?\s*(?:Rs\.?\s*)?[0-9]{1,3}(?:(?:,[0-9]{2,3}){1,5}(?:\.[0-9]{1,2})?|[0-9]{2,}\.[0-9]{2}(?<=[0-9]{5}\.[0-9]{2}))\s*/?-?\s*\)?$")
 # Bare decimals (carpet areas like 75.69, totals like 16,390.49)
-NUMERIC_RE = re.compile(r"^\(?\s*[0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,3})?\s*/?-?\s*\)?$")
+NUMERIC_RE = re.compile(r"^\(?\s*(?:[0-9]{1,3}(?:,[0-9]{2,3})*|[0-9]+)(?:\.[0-9]{1,3})?\s*/?-?\s*\)?$")
 PERCENT_RE = re.compile(r"^[0-9]{1,3}(?:\.[0-9]+)?\s*%$")
 NIL_RE = re.compile(r"^(NIL|N\.?A\.?|-{1,3})$", re.IGNORECASE)
 
@@ -43,7 +44,12 @@ _NUMERIC_NOISE = str.maketrans("", "", "'‘’“”`\"")
 
 
 def _denoise(text: str) -> str:
-    return text.translate(_NUMERIC_NOISE).strip()
+    text = text.translate(_NUMERIC_NOISE).strip()
+    # "5,39,37.566.33": in a comma-grouped amount, a dot before exactly
+    # three digits is a misread comma, not a decimal point.
+    if "," in text:
+        text = re.sub(r"\.(?=[0-9]{3}(?![0-9]))", ",", text)
+    return text
 
 
 def is_money(text: str) -> bool:
@@ -204,7 +210,12 @@ def build_rows(words: list[Word], gray: Optional[np.ndarray] = None) -> list[Row
         rule_rows = rows_from_rules(words, h_lines)
         covered = sum(len(r.words) for r in rule_rows)
         if rule_rows and covered >= 0.7 * len(words):
-            return _split_tall_bands(rule_rows, median_height)
+            # Text above, below or between the ruled areas (letterhead,
+            # sign-off) belongs to no band but must not be lost.
+            inside = {id(w) for r in rule_rows for w in r.words}
+            outside = rows_from_clustering([w for w in words if id(w) not in inside])
+            return sorted(_split_tall_bands(rule_rows, median_height) + outside,
+                          key=lambda r: r.y0)
     return rows_from_clustering(words)
 
 

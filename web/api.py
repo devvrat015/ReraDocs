@@ -1,12 +1,10 @@
 """JSON REST API for the Form 3 pipeline (DEV-28).
 
-Routes match DEV-28's suggested surface, minus `/api/chat` — that
-requires the grounded-chatbot layer, which doesn't exist yet (this pass
-builds the extraction/validation API and the schema fixes it depends
-on, not the LLM layer on top of it). Adding `/api/chat` without an LLM
-behind it would mean either faking a response or returning an empty
-stub that looks like a feature; neither is honest, so it's left out
-entirely rather than built as a placeholder.
+Routes match DEV-28's suggested surface, `/api/chat` included — the
+grounded chatbot (rera_pipeline/chatbot/) runs deterministic
+retrieval+computation first and only calls an LLM to phrase an
+already-determined, already-reliable answer; see that package's
+pipeline.py for the three-stage design.
 
 Every response is JSON. Errors use `{"error": "..."}` with a 4xx/5xx
 status — a custom JSONResponse, not FastAPI's default HTTPException
@@ -29,10 +27,12 @@ from typing import Optional
 
 from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rera_pipeline import config, storage
+from rera_pipeline.chatbot import answer_question
 from rera_pipeline.form3.api_schema import rebuild_analysis, serialize_form3_analysis
 from rera_pipeline.ingestion import ManifestEntry, load_manifest
 from rera_pipeline.pipeline import run_pipeline
@@ -199,6 +199,36 @@ def get_form3(document_id: str, run_id: Optional[int] = None):
         page_count=doc["page_count"], created_at=run["finished_at"] or run["started_at"],
     )
     return payload
+
+
+# --- POST /api/chat ---------------------------------------------------------
+
+class ChatRequest(BaseModel):
+    question: str
+    model: Optional[str] = None       # litellm model string; falls back to CHATBOT_MODEL env var
+    project_id: Optional[str] = None  # "current project" default; a project named in the
+                                       # question text itself always takes precedence over this
+
+
+@router.post("/chat")
+def chat(request: ChatRequest):
+    """Ask the grounded Form 3 chatbot a question.
+
+    Always 200 — the three possible outcomes (answerable /
+    unreliable / out_of_scope) are distinguished by the `mode` field in
+    the body, not by HTTP status, since none of them is an API error.
+    The LLM (if reached at all) only ever receives the normalized JSON
+    already computed by this pipeline — never the source PDF.
+    """
+    if not request.question or not request.question.strip():
+        return _error("Field 'question' is required.", 400)
+
+    with storage.connect() as conn:
+        response = answer_question(
+            request.question, conn, model=request.model, project_id=request.project_id,
+        )
+
+    return response.model_dump()
 
 
 # --- GET /api/runs/{run_id} --------------------------------------------------

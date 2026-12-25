@@ -147,3 +147,12 @@ def _coverage(analysis: dict) -> dict:
 @app.get("/health")
 def health():
     return {"status": "ok", "tessdata": str(config.TESSDATA_PATH)}
+
+
+@app.get("/studio")
+def studio(request: Request):
+    """Second UI: upload + grounded chatbot in one page, built entirely on
+    top of the existing JSON API (/api/form3, /api/projects, /api/chat) —
+    no new server-side logic, just a client-side page. The original
+    upload/browse UI above is untouched; this is additive."""
+    return templates.TemplateResponse(request, "studio.html", {})

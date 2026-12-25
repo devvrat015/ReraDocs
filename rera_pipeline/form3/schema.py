@@ -103,6 +103,7 @@ class UnitRow:
     extraction code itself always knew which list a row came from.
     """
     granularity: str                      # unit | aggregate | unknown
+    serial_no: Optional[str] = None
     wing: Optional[str] = None
     unit_number: Optional[str] = None
     carpet_area: Optional[str] = None
@@ -181,6 +182,9 @@ class Form3Analysis:
     sold_totals_source: str = "none"          # printed | row_sum | none
     unsold_rows: list[UnitRow] = field(default_factory=list)
     unsold_ready_reckoner_rate: Value = field(default_factory=Value)
+    unsold_totals: UnitRow = field(default_factory=lambda: UnitRow(granularity="aggregate"))
+    # One entry per floor band: {"floors": "1st to 4th", "rate": "67720", "page": 5}
+    ready_reckoner_rates: list[dict[str, Any]] = field(default_factory=list)
 
     # --- reconciliation (Table D) ---
     balance_cost_to_complete: Value = field(default_factory=Value)
@@ -200,6 +204,7 @@ class Form3Analysis:
 
     # --- CA sign-off (Table G) ---
     ca_firm: Value = field(default_factory=Value)
+    ca_office_address: Value = field(default_factory=Value)
     ca_name: Value = field(default_factory=Value)
     ca_frn: Value = field(default_factory=Value)
     ca_membership_no: Value = field(default_factory=Value)

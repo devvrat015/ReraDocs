@@ -10,3 +10,7 @@ pydantic==2.12.5
 tesserocr==2.13.0
 tessdata==1.0.0
 tessdata-eng==1.0.0
+litellm==1.106.6
+instructor==1.18.0
+mcp==2.3.0  # litellm's tool-calling path imports this unconditionally, even unused
+python-dotenv==1.2.1

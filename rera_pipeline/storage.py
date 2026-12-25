@@ -97,9 +97,27 @@ CREATE TABLE IF NOT EXISTS warnings (
     message TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS model_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    purpose TEXT NOT NULL,          -- e.g. 'chat_phrasing'
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    question TEXT,
+    document_id TEXT,
+    run_id INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cached_tokens INTEGER,
+    latency_ms REAL,
+    cost_usd REAL,
+    validation_status TEXT NOT NULL   -- ok | validation_failed | error
+);
+
 CREATE INDEX IF NOT EXISTS idx_pages_doc ON pages(document_id);
 CREATE INDEX IF NOT EXISTS idx_fields_doc ON fields(document_id);
 CREATE INDEX IF NOT EXISTS idx_warnings_doc ON warnings(document_id);
+CREATE INDEX IF NOT EXISTS idx_model_calls_created ON model_calls(created_at);
 """
 
 
@@ -161,8 +179,14 @@ def upsert_document(conn: sqlite3.Connection, doc: dict[str, Any]) -> None:
         ON CONFLICT(id) DO UPDATE SET
             filename=excluded.filename, filepath=excluded.filepath,
             sha256=excluded.sha256, size_bytes=excluded.size_bytes,
-            project_id=excluded.project_id, project_name=excluded.project_name,
-            manifest_type_hint=excluded.manifest_type_hint,
+            -- COALESCE, not a plain overwrite: re-processing a document
+            -- (e.g. re-uploading it without the optional project fields
+            -- filled in) must not erase project linkage a manifest or an
+            -- earlier upload already established. A re-upload that DOES
+            -- supply a new project_id/name still legitimately updates it.
+            project_id=COALESCE(excluded.project_id, documents.project_id),
+            project_name=COALESCE(excluded.project_name, documents.project_name),
+            manifest_type_hint=COALESCE(excluded.manifest_type_hint, documents.manifest_type_hint),
             manifest_matched=excluded.manifest_matched,
             page_count=excluded.page_count, status=excluded.status
         """,
@@ -325,3 +349,36 @@ def runs_for_document(conn: sqlite3.Connection, document_id: str) -> list[sqlite
 
 def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[sqlite3.Row]:
     return conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+
+
+def insert_model_call(conn: sqlite3.Connection, row: dict[str, Any]) -> int:
+    """Log one LLM call (DEV-28: provider/model/purpose/tokens/latency/cost/status)."""
+    row = {
+        "document_id": None, "run_id": None, "question": None,
+        "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+        "latency_ms": None, "cost_usd": None,
+        **row,
+    }
+    cur = conn.execute(
+        """
+        INSERT INTO model_calls
+            (created_at, purpose, provider, model, question, document_id, run_id,
+             input_tokens, output_tokens, cached_tokens, latency_ms, cost_usd,
+             validation_status)
+        VALUES (:created_at, :purpose, :provider, :model, :question, :document_id, :run_id,
+                :input_tokens, :output_tokens, :cached_tokens, :latency_ms, :cost_usd,
+                :validation_status)
+        """,
+        row,
+    )
+    return int(cur.lastrowid)
+
+
+def model_calls_for_run(conn: sqlite3.Connection, run_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM model_calls WHERE run_id=? ORDER BY id", (run_id,)
+    ).fetchall()
+
+
+def all_model_calls(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM model_calls ORDER BY id").fetchall()
