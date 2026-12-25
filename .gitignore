@@ -3,3 +3,6 @@ __pycache__/
 data/
 .claude/
 .env
+
+# Review files list values read from the documents; keep them local.
+extraction_review/
