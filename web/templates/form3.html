@@ -142,6 +142,16 @@
         <th>Bank withdrawals</th><td>{{ val(a.bank_withdrawals) }}</td></tr>
     <tr><th>Closing balance</th><td>{{ val(a.bank_closing_balance) }}</td><th></th><td></td></tr>
   </table>
+  {% if a.get('bank_accounts') %}
+  <h3>Designated bank accounts</h3>
+  <table>
+    <tr><th>Account</th><th>Opening</th><th>Deposits</th><th>Withdrawals</th><th>Closing</th></tr>
+    {% for b in a.bank_accounts %}
+    <tr><td>{{ b.account or '&mdash;'|safe }}</td>
+      {% for k in ['opening', 'deposits', 'withdrawals', 'closing'] %}<td>{{ '-' if b[k] == '-' else money(b[k]) }}</td>{% endfor %}</tr>
+    {% endfor %}
+  </table>
+  {% endif %}
   {% if a.finance_rows %}
   <h3>Means of finance</h3>
   <table>

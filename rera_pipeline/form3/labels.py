@@ -110,7 +110,7 @@ SUBJECT_PROJECT_QUOTED_RE = re.compile(
 # (key, display label, matching pattern)
 LAND_COST_LINES = [
     ("land_value_asr", "Land value as per ASR / acquisition cost of land",
-     _any("Value of the land as ascertained", "Acquisition Cost of Land",
+     _any("Value of the land as ascertained", "Value of land as ascertained", "Acquisition Cost of Land",
           "Value of the land")),
     ("premium_development_rights", "Premium for development rights / FSI",
      _any("Premium payable to obtain", "Expenditure of Premium payable",
@@ -139,26 +139,29 @@ DEVELOPMENT_COST_LINES = [
      _any("Actual Cost of construction", "Actual Cost of constructionincurred",
           "as per the books of accounts as verified")),
     ("construction_permitted", "Permitted construction cost (lower of certified and books)",
-     _any("Permitted Cost of Construction")),
+     _any("Permitted Cost of Construction", "Expenditure for construction. Minimum of")),
     ("additional_items", "Additional items not in estimated cost",
      _any("additional items not included")),
     ("onsite_development", "On-site development expenditure (excl. construction)",
      _any("On-site expenditure", "Expenditure for development for entire project",
-          "Estimated Expenditure for development")),
+          "Estimated Expenditure for development",
+          "Expenditure for development of entire project")),
     ("taxes_cess", "Taxes, cess, fees, charges, premiums payable to authorities",
      _any("Payment of Taxes", "Estimated taxes", "Expenditure towards taxes",
           "towards taxes ,cess", "taxes ,cess")),
     ("finance_interest", "Interest / principal payable to banks, NBFCs, lenders",
      _any("Interest payable to financial institutions",
           "Principal sum and interest payable",
-          "Interest to Financial institutions")),
+          "Interest to Financial institutions", "Interst payable to financial institutions")),
 ]
 
 SUBTOTAL_LAND = _any("Sub-Total of LAND COST", "Sub- Total of Land Cost",
-                     "Sub-Total of Land Cost", "Subtotal of Land Cost")
+                     "Sub-Total of Land Cost", "Subtotal of Land Cost",
+                     "Sub Total of Land Cost")
 SUBTOTAL_DEVELOPMENT = _any("Sub-Total of Development Cost",
                             "Sub-Total of Construction/ Development",
-                            "Sub-Total of Construction", "Sub- Total of Development")
+                            "Sub-Total of Construction", "Sub- Total of Development",
+                            "Sub Total of Development Cost")
 # The bracket after "Project" is optional because OCR drops the closing
 # paren ("Total Cost of the Project (Estimated 1,738,252,214"). The
 # Estimated/Actual word itself is what distinguishes the two, so it stays
@@ -202,7 +205,7 @@ RECONCILIATION_FIELDS = [
     # amount 07 sales proceeds"), and the phrase is distinctive enough
     # within the reconciliation table on its own.
     ("estimated_unsold_proceeds", "Estimated sales proceeds from unsold apartments",
-     re.compile(r"sales\s+proceeds", re.IGNORECASE)),
+     re.compile(r"sales\s+proc[a-z]{3,5}\b", re.IGNORECASE)),
     ("estimated_total_receivables", "Estimated receivables of ongoing project",
      _any("Estimated receivables of ongoing project")),
 ]
@@ -215,9 +218,9 @@ BANK_FIELDS = [
 ]
 
 # --- CA sign-off ---------------------------------------------------------
-FRN_RE = re.compile(r"F\.?\s?R\.?\s?No\.?\s*[:\-]?\s*([0-9]{5,6}[A-Z]?)", re.IGNORECASE)
+FRN_RE = re.compile(r"(?:F\.?\s?R\.?\s?No|\bFRN)\.?\s*[:\-]?\s*([0-9]{5,6}[A-Z]?)", re.IGNORECASE)
 MEMBERSHIP_RE = re.compile(r"(?:Membership\s+(?:No|Number)|M\.?\s?(?:No|Number))\.?\s*[:\-]?\s*([0-9]{5,7})", re.IGNORECASE)
-UDIN_RE = re.compile(r"UDIN\s*[:\-]?\s*([0-9A-Z]{15,22})", re.IGNORECASE)
+UDIN_RE = re.compile(r"UDIN(?:\s*No\.?)?\s*[:\-]?\s*([0-9A-Z]{15,22})", re.IGNORECASE)
 CA_FIRM_RE = re.compile(r"chartered\s+account", re.IGNORECASE)
 DATE_RE = re.compile(r"\b([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})\b")
 PLACE_RE = re.compile(r"Place\s*[:\-]+\s*\.?\s*([A-Za-z]{3,20})", re.IGNORECASE)

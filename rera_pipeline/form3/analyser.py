@@ -235,6 +235,8 @@ def analyse_form3(pages: list[Page], document_id: Optional[str] = None,
     _extract_receivables(analysis, views)
     _extract_reconciliation(analysis, views)
     _extract_bank_and_finance(analysis, views)
+    _extract_bank_accounts(analysis, views)
+    _extract_ca_comments(analysis, views)
     _extract_signoff(analysis, views)
 
     analysis.checks = run_checks(analysis)
@@ -737,9 +739,16 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
     unsold_start = _find_anchor(views, L.READY_RECKONER_SECTION)
     recon_start = _find_anchor(views, L.TABLE_D_HEADING)
 
+    # Some filings print only the totals in Table C ("Please refer Annexure A")
+    # and put the units on later pages.
+    annexure_a = _referred_annexure(views, "A")
+    annexure_b = _referred_annexure(views, "B")
+
     if sold_start:
         end = unsold_start or recon_start
-        analysis.sold_rows = _rows_between(views, sold_start, end, min_money=2)
+        analysis.sold_rows = (
+            _rows_between(views, annexure_a, annexure_b, min_money=2) if annexure_a
+            else _rows_between(views, sold_start, end, min_money=2))
         printed = _printed_total_row(views, sold_start, end)
         if printed:
             analysis.sold_totals = printed
@@ -750,6 +759,8 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
         # Unsold units have no sale yet, so their rows carry a single
         # valuation amount rather than the consideration/received/
         # balance triple of the sold table.
+        if annexure_b:
+            unsold_start, end = annexure_b, None
         analysis.unsold_rows = _rows_between(views, unsold_start, end,
                                              min_money=1, unsold=True)
         total = _printed_total_row(views, unsold_start, end, count=1)
@@ -770,6 +781,15 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
             analysis.sold_totals_source = "row_sum"
 
     _warn_if_rows_incomplete(analysis)
+
+
+def _referred_annexure(views: list[_PageView], letter: str) -> Optional[_Anchor]:
+    """Where "Annexure <letter>" starts, if a table says to refer to it."""
+    reference = re.compile(rf"refer\s+(?:to\s+)?Annexure\s*-?\s*{letter}\b", re.IGNORECASE)
+    if not any(reference.search(view.page.text) for view in views):
+        return None
+    heading = re.compile(rf"^\W*Annexure\s*-?\s*{letter}\W*$", re.IGNORECASE)
+    return _find_anchor(views, heading)
 
 
 def _floor_rates(view: _PageView) -> list[dict]:
@@ -841,8 +861,7 @@ def _rows_between(views: list[_PageView], start: _Anchor, end: Optional[_Anchor]
             parsed.append((view, row, unit_row))
     if unsold:
         parsed = _with_unreadable_valuations(in_section, parsed)
-    else:
-        _reread_doubtful_cells(parsed)
+    _reread_doubtful_cells(parsed, check_amounts=not unsold)
     return [unit_row for _, _, unit_row in parsed]
 
 
@@ -894,7 +913,8 @@ def _adds_up(consideration: Optional[str], received: Optional[str],
     return abs(float(consideration) - float(received or 0) - float(balance or 0)) <= 2
 
 
-def _reread_doubtful_cells(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
+def _reread_doubtful_cells(parsed: list[tuple[_PageView, Row, UnitRow]],
+                           check_amounts: bool) -> None:
     """Re-read single cells of rows that visibly went wrong.
 
     A new reading is accepted only when the row then proves it: the three
@@ -923,14 +943,19 @@ def _reread_doubtful_cells(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None
         left = np.percentile([x0 for x0, _ in xs], 2) - 8
         right = np.percentile([x1 for _, x1 in xs], 98) + 8
         centre, half = (row.y0 + row.y1) / 2, 0.75 * view.line_height
-        return ocr.read_number(view.page.gray, (left, centre - half, right, centre + half))
+        # A slightly wider crop often recovers a lost decimal point or digit.
+        return list(dict.fromkeys(
+            text for extra in (0, 22)
+            for text in ocr.read_number(
+                view.page.gray, (left - extra, centre - half, right + extra, centre + half))))
 
     for view, row, unit_row in parsed:
         original = [getattr(unit_row, k) for k in _AMOUNTS]
-        if not _adds_up(*original):
+        if check_amounts and not _adds_up(*original):
             options = []
             for name, value in zip(_AMOUNTS, original):
-                found = [normalize_amount(t) for t in reread(view, row, name) if is_money(t)]
+                found = [normalize_amount(t) for t in reread(view, row, name)
+                         if is_money(t) or re.fullmatch(r"\d{1,3}\.00", t)]
                 options.append([value] + [v for v in dict.fromkeys(found) if v and v != value])
             fits = [c for c in itertools.product(*options) if _adds_up(*c)]
             if fits:
@@ -1052,6 +1077,8 @@ def _unit_number_from(identity: list[Word], wing_word: Optional[Word],
     candidates = [
         (w, text) for w, text in numbered
         if _FLAT_RE.match(text) and text != area
+        # Several "digits" in a sliver of ink are a rule fragment, not a number.
+        and w.x1 - w.x0 >= 0.25 * len(text) * (w.y1 - w.y0)
     ]
     if not candidates:
         return None
@@ -1190,6 +1217,18 @@ def _extract_reconciliation(analysis: Form3Analysis, views: list[_PageView]) -> 
             continue
         _assign_first(analysis, key, views, pattern, scope=scope)
 
+    # "NA" in the amount column outranks the 70%/100% quoted in the question.
+    for view in scope:
+        for _, row in view.find_rows(re.compile(r"deposited\s+in", re.IGNORECASE), skip_claimed=False):
+            band = view.band_for(row)
+            marker = next((w for w in (band or row).words
+                           if re.fullmatch(r"N\.?A\.?", w.text.strip(" |"))), None)
+            if marker:
+                analysis.deposit_rule_percent = Value(
+                    raw_text="NA", page=view.number,
+                    confidence=marker.confidence, status="found")
+                return
+
     for view in scope:
         match = L.DEPOSIT_RULE_RE.search(view.page.text)
         if match:
@@ -1213,7 +1252,8 @@ def _assign_area(analysis: Form3Analysis, views: list[_PageView],
             areas = []
             for word in view.context_words(row):
                 text = word.text.strip()
-                if word.x1 <= label_x or is_money(text) or "," in text:
+                grouped_area = re.fullmatch(r"\d{1,2},\d{3}\.\d{2}", text)
+                if word.x1 <= label_x or ((is_money(text) or "," in text) and not grouped_area):
                     continue
                 if not is_numeric(text) or normalize_amount(text) is None:
                     continue
@@ -1243,6 +1283,7 @@ def _extract_bank_and_finance(analysis: Form3Analysis, views: list[_PageView]) -
         scope = [v for v in views if v.number in finance_pages]
         for view in scope:
             previous = ""
+            columns: list[int] = []
             for row in view.rows:
                 money = row.money_words()
                 # Drop amounts, table-rule debris and stray single letters.
@@ -1251,17 +1292,94 @@ def _extract_bank_and_finance(analysis: Form3Analysis, views: list[_PageView]) -
                 # "Total Borrowed Funds (Secured)" wraps above its amounts.
                 if label.lower().startswith("drawdown") and "funds" in previous.lower():
                     label = f"{previous} {label}"
-                previous = label
+                if len(label) >= 6:
+                    previous = label
                 if len(money) < 1 or len(label) < 6:
                     continue
                 if not re.search(r"funds|receipts|borrowed|own|total", label, re.IGNORECASE):
                     continue
+                # A blank column must stay blank, not shift the others left.
+                if len(money) == 3:
+                    columns = [w.x1 for w in money]
+                elif columns:
+                    slots: list[Optional[Word]] = [None, None, None]
+                    for word in money:
+                        slots[min(range(3), key=lambda i: abs(columns[i] - word.x1))] = word
+                    money = slots
                 analysis.finance_rows.append({
                     "particulars": label[:80],
-                    "amounts": [normalize_amount(w.text) for w in money],
-                    "raw": [w.text for w in money],
+                    "amounts": [normalize_amount(w.text) if w else None for w in money],
+                    "raw": [w.text if w else "-" for w in money],
                     "page": view.number,
                 })
+
+
+def _extract_bank_accounts(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """Every designated account's own block; a filing may list more than one."""
+    heading = re.compile(r"Bank\s+Account\s+Details?\s*[-–:]\s*(\S.*)$", re.IGNORECASE)
+    fields = (("opening", r"Opening\s+Balance"), ("deposits", r"\bDeposits\b"),
+              ("withdrawals", r"\bWithdrawals\b"), ("closing", r"Closing\s+Balance"))
+    name, account = None, None
+    for view in views:
+        for row in view.rows:
+            title = heading.search(row.text)
+            if title and not re.match(r"Actual|Designated", title.group(1), re.IGNORECASE):
+                name = title.group(1).strip(" |")
+            for key, pattern in fields:
+                label = re.search(pattern, row.text, re.IGNORECASE)
+                if not label:
+                    continue
+                if key == "opening":
+                    account = {"account": name, "opening": None, "deposits": None,
+                               "withdrawals": None, "closing": None, "page": view.number}
+                    analysis.bank_accounts.append(account)
+                    name = None
+                if account is None:
+                    continue
+                words = sorted(row.words, key=lambda w: w.x0)
+                amounts = [w for w in words if is_money(w.text)]
+                if amounts:
+                    account[key] = normalize_amount(amounts[-1].text)
+                elif words and NIL_RE.match(words[-1].text.strip(" |")):
+                    account[key] = "-"
+
+    if len(analysis.bank_accounts) > 1:
+        # No single printed figure answers "deposits" then, and taking one
+        # account's deposits with another's closing balance would be wrong.
+        analysis.bank_deposits = Value()
+        analysis.bank_withdrawals = Value()
+        analysis.bank_closing_balance = Value()
+        analysis.warnings.append(
+            f"{len(analysis.bank_accounts)} designated bank accounts are listed; "
+            "see the account-wise table rather than a single deposits figure.")
+
+
+def _extract_ca_comments(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """Table G: one ruled cell per comment."""
+    start = _find_anchor(views, re.compile(r"Comments\s*/?\s*Observations", re.IGNORECASE))
+    if not start:
+        return
+    end = re.compile(r"Yours\s+Faithfully|Agreed\s+and|Signature|\bFor\s+[A-Z]", re.IGNORECASE)
+    comments: list[str] = []
+    for view in views:
+        if view.number != start.page:
+            continue
+        for band in view.bands or view.rows:
+            if not start < _position_of(view, band):
+                continue
+            if end.search(band.text):
+                break
+            # The cell's printed lines, then the serial number and rule debris removed.
+            words = [w for row in view.rows if band.y0 <= (row.y0 + row.y1) / 2 < band.y1
+                     for w in sorted(row.words, key=lambda w: w.x0)] or band.words
+            text = " ".join(w.text for w in words if not re.fullmatch(r"\d{1,2}|[|_\[\]]+", w.text))
+            text = text.strip(" |_-")
+            if len(re.findall(r"[A-Za-z]", text)) >= 15:
+                comments.append(text)
+    if comments:
+        analysis.ca_comments = Value(
+            raw_text=" | ".join(f"{i}. {c}" for i, c in enumerate(comments, 1)),
+            page=start.page, status="found")
 
 
 # --- CA sign-off --------------------------------------------------------------
@@ -1283,9 +1401,10 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
             # The signatory's name sits on the line(s) just above the membership number.
             match = re.search(
                 r"\b(CA\.?[ \t]+[A-Z][A-Za-z.]*(?:[ \t]+(?!Date\b|Place\b)[A-Z][A-Za-z.]*){1,3})[^\n]*\n"
-                r"(?:[^\n]*\n){0,2}?[^\n]*Membership", text)
+                r"(?:[^\n]*\n){0,2}?[^\n]*(?:Membership|\bM\.?[ \t]?No\b)", text)
             if match:
-                analysis.ca_name = Value(raw_text=match.group(1), page=view.number,
+                name = re.sub(r"(?:[ \t]+[A-Z]{1,2})+$", "", match.group(1))
+                analysis.ca_name = Value(raw_text=name, page=view.number,
                                          confidence=view.confidence, status="found")
         if analysis.ca_udin.status != "found":
             match = L.UDIN_RE.search(text)
@@ -1312,6 +1431,18 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
             analysis.ca_firm = Value(raw_text=match.group(1), page=view.number,
                                      confidence=view.confidence, status="found")
             break
+
+    if analysis.ca_firm.raw_text:
+        analysis.ca_firm.raw_text = re.sub(r"^For\s+", "", analysis.ca_firm.raw_text)
+
+    if analysis.ca_office_address.status != "found":
+        for view in views:
+            match = re.search(r"^\W*[O0]?ffice\s*#\s*([^\n]{10,200}?\d{6})", view.page.text, re.MULTILINE)
+            if match:
+                analysis.ca_office_address = Value(
+                    raw_text=f"# {match.group(1)}", page=view.number,
+                    confidence=view.confidence, status="found")
+                break
 
     # An unlabelled letterhead address: street line, city and PIN, then e-mail.
     if analysis.ca_office_address.status != "found":

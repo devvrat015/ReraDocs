@@ -201,6 +201,9 @@ class Form3Analysis:
 
     # --- means of finance (Table F) ---
     finance_rows: list[dict[str, Any]] = field(default_factory=list)
+    # One entry per designated account: {"account", "opening", "deposits",
+    # "withdrawals", "closing", "page"}
+    bank_accounts: list[dict[str, Any]] = field(default_factory=list)
 
     # --- CA sign-off (Table G) ---
     ca_firm: Value = field(default_factory=Value)
