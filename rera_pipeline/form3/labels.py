@@ -40,7 +40,8 @@ HEADER_FIELDS = {
 RERA_NUMBER_RE = re.compile(r"\bP[0-9]{11}\b")
 APPLIED_FOR_RE = _any("Applied For")
 AS_ON_RE = re.compile(
-    r"AS\s+ON\s+([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})", re.IGNORECASE
+    r"(?:AS\s+ON|Work\s+done\s+till)\s+([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4}"
+    r"|[0-9]{1,2}(?:st|nd|rd|th)?\s+[A-Z][a-z]+,?\s+[0-9]{4})", re.IGNORECASE
 )
 
 # --- header fallbacks: the compliance sentence --------------------------
@@ -136,10 +137,12 @@ DEVELOPMENT_COST_LINES = [
      _any("Estimated Cost of Construction", "Construction cost incurred including site",
           "cost incuured for construction", "cost incurred for construction")),
     ("construction_books", "Construction cost as per books, verified by CA",
-     _any("Actual Cost of construction", "Actual Cost of constructionincurred",
-          "as per the books of accounts as verified")),
+     # Not the footnote's "estimated/actual cost of construction".
+     re.compile(r"(?<!/)Actual\s+Cost\s+of\s+construction|as\s+per\s+the\s+books\s+of\s+accounts\s+as\s+verified",
+                re.IGNORECASE)),
     ("construction_permitted", "Permitted construction cost (lower of certified and books)",
-     _any("Permitted Cost of Construction", "Expenditure for construction. Minimum of")),
+     re.compile(r"Permitted\s+Cost\s+of\s+Construction|Expenditure\s+for\s+construction\.?\s*Minimum\s+of",
+                re.IGNORECASE)),
     ("additional_items", "Additional items not in estimated cost",
      _any("additional items not included")),
     ("onsite_development", "On-site development expenditure (excl. construction)",
@@ -167,7 +170,7 @@ SUBTOTAL_DEVELOPMENT = _any("Sub-Total of Development Cost",
 # Estimated/Actual word itself is what distinguishes the two, so it stays
 # required.
 TOTAL_ESTIMATED = re.compile(
-    r"Total\s+Cost\s+of\s+the\s+Project\s*\(?\s*Estimated"
+    r"Total\s+Cost\s+of\s+(?:the\s+)?Project\s*\(?\s*Estimated"
     r"|Total\s+Estimated\s+Cost", re.IGNORECASE)
 TOTAL_INCURRED = re.compile(
     r"Total\s+Cost\s+of\s+the\s+Project\s*\(?\s*Actual"
@@ -260,7 +263,9 @@ TABLE_B_HEADING = _any("Table B", "Actual Cost Incurred on the Project")
 TABLE_C_HEADING = re.compile(
     r"Table\s+C|Annexure\s*-?\s*A\b"
     r"|Statement\s+(?:of|for)\s+[Cc]alculation\s+of\s+Receivables", re.IGNORECASE)
-READY_RECKONER_SECTION = _any("Unsold Inventory Valuation")
+# Either the full title anywhere, or "Unsold Inventory" alone on its line.
+READY_RECKONER_SECTION = re.compile(
+    r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+Inventory\W*$", re.IGNORECASE)
 TABLE_D_HEADING = _any("Table D", "Comparison between Balance Cost",
                        "ADDITIONAL INFORMATION FOR ONGOING PROJECT")
 

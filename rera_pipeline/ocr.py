@@ -96,6 +96,11 @@ _PAPER_LEVEL = 225
 # Cells are recognized smaller than rendered (300 DPI -> ~210): the source
 # scans are ~150 DPI, and the upscaled glyph edges cost digits.
 _CELL_SCALE = 0.7
+# A table in very small type (rows under 25 px) needs enlarging instead. No
+# one size reads every such cell, so each is read as (scale, margin) below
+# and the majority wins.
+_SMALL_CELL_HEIGHT = 25
+_SMALL_CELL_READINGS = ((1.25, 4), (1.5, 3), (1.75, 3))
 
 
 def _rule_mask(binarized: np.ndarray) -> np.ndarray:
@@ -117,7 +122,7 @@ def _table_cells(rules: np.ndarray) -> list[tuple[int, int, int, int]]:
     # takes in its neighbours' text, which then gets read twice.
     return [
         (int(x), int(y), int(w), int(h)) for x, y, w, h, area in stats[1:count]
-        if 25 <= h <= height // 3 and 25 <= w <= width * 0.9 and area >= 0.85 * w * h
+        if 16 <= h <= height // 3 and 25 <= w <= width * 0.9 and area >= 0.85 * w * h
     ]
 
 
@@ -129,6 +134,18 @@ def _get_cell_api() -> "tesserocr.PyTessBaseAPI":
             path=_tessdata_dir(), lang="eng", psm=tesserocr.PSM.SINGLE_BLOCK
         )
     return _CELL_API
+
+
+def read_text(binary: np.ndarray, box: tuple[int, int, int, int]) -> str:
+    """Re-read a block of English text; `mar` turns some of it into Devanagari."""
+    x0, y0, x1, y1 = (max(0, int(v)) for v in box)
+    crop = binary[y0:y1, x0:x1]
+    if crop.size == 0:
+        return ""
+    api = _get_cell_api()
+    api.SetImage(Image.fromarray(cv2.copyMakeBorder(
+        crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)))
+    return (api.GetUTF8Text() or "").strip()
 
 
 def read_number(binary: np.ndarray, box: tuple[int, int, int, int]) -> list[str]:
@@ -148,7 +165,7 @@ def read_number(binary: np.ndarray, box: tuple[int, int, int, int]) -> list[str]
         return []
     crop[_rule_mask(crop) > 0] = 255
     readings: list[str] = []
-    for scale in (0.7, 1.0, 1.4, 2.0):
+    for scale in (0.7, 1.0, 1.4, 2.0, 1.25, 1.75):
         sized = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         sized = cv2.copyMakeBorder(sized, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
         _NUMBER_API.SetImage(Image.fromarray(sized))
@@ -161,22 +178,38 @@ def read_number(binary: np.ndarray, box: tuple[int, int, int, int]) -> list[str]
 def _read_cells(clean: np.ndarray, cells: list[tuple[int, int, int, int]]) -> list["Word"]:
     """Recognize each table cell on its own, in page coordinates."""
     words: list[Word] = []
-    pad = 20
     for x, y, w, h in cells:
-        crop = clean[y:y + h, x:x + w]
-        if (crop < 200).sum() < 30:
+        if (clean[y:y + h, x:x + w] < 200).sum() < 30:
             continue  # blank cell
-        crop = cv2.resize(crop, None, fx=_CELL_SCALE, fy=_CELL_SCALE, interpolation=cv2.INTER_CUBIC)
-        crop = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
-        api = _get_cell_api()
-        api.SetImage(Image.fromarray(crop))
-        api.Recognize()
-        for word in _extract_words(api):
-            if word.confidence < 10:
-                continue
-            word.x0, word.x1 = (int((v - pad) / _CELL_SCALE) + x for v in (word.x0, word.x1))
-            word.y0, word.y1 = (int((v - pad) / _CELL_SCALE) + y for v in (word.y0, word.y1))
-            words.append(word)
+        if h >= _SMALL_CELL_HEIGHT:
+            words.extend(_read_cell(clean, (x, y, w, h), _CELL_SCALE, 0))
+            continue
+        readings = [_read_cell(clean, (x, y, w, h), scale, margin)
+                    for scale, margin in _SMALL_CELL_READINGS]
+        texts = [" ".join(word.text for word in reading) for reading in readings]
+        best = max(range(len(readings)), key=lambda i: (
+            bool(texts[i]), texts.count(texts[i]),
+            sum(word.confidence for word in readings[i]) / max(len(readings[i]), 1)))
+        words.extend(readings[best])
+    return words
+
+
+def _read_cell(clean: np.ndarray, cell: tuple[int, int, int, int],
+               scale: float, margin: int) -> list["Word"]:
+    """One reading of one cell, with word boxes in page coordinates."""
+    x, y, w, h = cell
+    pad = 20
+    left, top = max(0, x - margin), max(0, y - margin)
+    crop = clean[top:y + h + margin, left:x + w + margin]
+    crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    crop = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+    api = _get_cell_api()
+    api.SetImage(Image.fromarray(crop))
+    api.Recognize()
+    words = [word for word in _extract_words(api) if word.confidence >= 10]
+    for word in words:
+        word.x0, word.x1 = (int((v - pad) / scale) + left for v in (word.x0, word.x1))
+        word.y0, word.y1 = (int((v - pad) / scale) + top for v in (word.y0, word.y1))
     return words
 
 
