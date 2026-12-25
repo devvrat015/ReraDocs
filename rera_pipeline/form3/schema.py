@@ -182,6 +182,8 @@ class Form3Analysis:
     sold_totals_source: str = "none"          # printed | row_sum | none
     unsold_rows: list[UnitRow] = field(default_factory=list)
     unsold_ready_reckoner_rate: Value = field(default_factory=Value)
+    # Totals printed part-way down the sold table, one per wing or block.
+    sold_subtotals: list[dict[str, Any]] = field(default_factory=list)
     unsold_totals: UnitRow = field(default_factory=lambda: UnitRow(granularity="aggregate"))
     # One entry per floor band: {"floors": "1st to 4th", "rate": "67720", "page": 5}
     ready_reckoner_rates: list[dict[str, Any]] = field(default_factory=list)

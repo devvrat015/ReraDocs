@@ -210,6 +210,7 @@ def rebuild_analysis(stored: dict[str, Any]) -> Form3Analysis:
         sold_totals=_rebuild_unit_row(stored["sold_totals"]),
         sold_totals_source=stored.get("sold_totals_source", "none"),
         unsold_rows=[_rebuild_unit_row(r) for r in stored.get("unsold_rows", [])],
+        sold_subtotals=stored.get("sold_subtotals", []),
         unsold_totals=_rebuild_unit_row(stored.get("unsold_totals") or {"granularity": "aggregate"}),
         ready_reckoner_rates=stored.get("ready_reckoner_rates", []),
         finance_rows=stored.get("finance_rows", []),
@@ -257,6 +258,7 @@ def serialize_form3_analysis(
     out["sold_totals_source"] = analysis.sold_totals_source
     out["unsold_rows"] = [serialize_unit_row(r) for r in analysis.unsold_rows]
     out["unsold_totals"] = serialize_unit_row(analysis.unsold_totals)
+    out["sold_subtotals"] = analysis.sold_subtotals
     out["ready_reckoner_rates"] = analysis.ready_reckoner_rates
 
     out["finance_rows"] = analysis.finance_rows

@@ -115,7 +115,7 @@ LAND_COST_LINES = [
           "Value of the land")),
     ("premium_development_rights", "Premium for development rights / FSI",
      _any("Premium payable to obtain", "Expenditure of Premium payable",
-          "Amount of Premium payable")),
+          "Amount of Premium payable", "Expenditure on Premium")),
     ("tdr_acquisition", "Acquisition cost of TDR",
      _any("Acquisition cost of TDR", "Acquisition of TDR", "cost of TDR")),
     ("state_government_payable", "Amounts payable to State Government / authorities",
@@ -138,7 +138,8 @@ DEVELOPMENT_COST_LINES = [
           "cost incuured for construction", "cost incurred for construction")),
     ("construction_books", "Construction cost as per books, verified by CA",
      # Not the footnote's "estimated/actual cost of construction".
-     re.compile(r"(?<!/)Actual\s+Cost\s+of\s+construction|as\s+per\s+the\s+books\s+of\s+accounts\s+as\s+verified",
+     re.compile(r"(?<!/)Actual\s+Cost\s+of\s+construction|as\s+per\s+the\s+books\s+of\s+accounts\s+as\s+verified"
+                r"|Actual\s+cost\s+incurred\s+as\s+per\s+the\s+books",
                 re.IGNORECASE)),
     ("construction_permitted", "Permitted construction cost (lower of certified and books)",
      re.compile(r"Permitted\s+Cost\s+of\s+Construction|Expenditure\s+for\s+construction\.?\s*Minimum\s+of",
@@ -150,7 +151,7 @@ DEVELOPMENT_COST_LINES = [
           "Estimated Expenditure for development",
           "Expenditure for development of entire project")),
     ("taxes_cess", "Taxes, cess, fees, charges, premiums payable to authorities",
-     _any("Payment of Taxes", "Estimated taxes", "Expenditure towards taxes",
+     _any("Payment of Taxes", "Estimated taxes", "Estimated of Taxes", "Expenditure towards taxes",
           "towards taxes ,cess", "taxes ,cess")),
     ("finance_interest", "Interest / principal payable to banks, NBFCs, lenders",
      _any("Interest payable to financial institutions",
@@ -265,7 +266,7 @@ TABLE_C_HEADING = re.compile(
     r"|Statement\s+(?:of|for)\s+[Cc]alculation\s+of\s+Receivables", re.IGNORECASE)
 # Either the full title anywhere, or "Unsold Inventory" alone on its line.
 READY_RECKONER_SECTION = re.compile(
-    r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+Inventory\W*$", re.IGNORECASE)
+    r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+(?:Inventory|Units?)\W*$", re.IGNORECASE)
 TABLE_D_HEADING = _any("Table D", "Comparison between Balance Cost",
                        "ADDITIONAL INFORMATION FOR ONGOING PROJECT")
 

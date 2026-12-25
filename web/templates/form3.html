@@ -90,6 +90,10 @@
       <td>{{ money(a.sold_totals.balance) }}</td>
     </tr>
   </table>
+  {% for t in a.get('sold_subtotals', []) %}
+  <p>Total{% if t.wing %} for wing {{ t.wing }}{% endif %}: area {{ t.carpet_area or '&mdash;'|safe }},
+    consideration {{ money(t.consideration) }}, received {{ money(t.received) }}, balance {{ money(t.balance) }}</p>
+  {% endfor %}
   {% if a.sold_totals.carpet_area %}<p>Sold total carpet area: {{ a.sold_totals.carpet_area }}</p>{% endif %}
   <p class="muted">{{ a.sold_rows|length }} sold rows and {{ a.unsold_rows|length }} unsold rows read from the annexure.</p>
 

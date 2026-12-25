@@ -49,6 +49,10 @@ def _denoise(text: str) -> str:
     # three digits is a misread comma, not a decimal point.
     if "," in text:
         text = re.sub(r"\.(?=[0-9]{3}(?![0-9]))", ",", text)
+    # "517,495411.11": a comma dropped between two groups of three.
+    lost = re.fullmatch(r"(\(?\d{1,3}(?:,\d{3})+)(\d{3}(?:\.\d{1,2})?\)?)", text)
+    if lost:
+        text = f"{lost.group(1)},{lost.group(2)}"
     return text
 
 

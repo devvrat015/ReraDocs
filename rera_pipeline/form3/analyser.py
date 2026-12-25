@@ -353,6 +353,9 @@ def _extract_header(analysis: Form3Analysis, views: list[_PageView]) -> None:
 
     _extract_header_from_compliance_sentence(analysis, views)
 
+    if analysis.project_name.raw_text:
+        analysis.project_name.raw_text = re.sub(r"^the\s+(?=[A-Z]{2})", "", analysis.project_name.raw_text)
+
     first = views[0]
     match = re.search(r"Office\s+Address\s*[:\-]\s*(.{10,200})", first.page.text, re.IGNORECASE)
     if match:
@@ -458,12 +461,13 @@ def _extract_cost_tables(analysis: Form3Analysis, views: list[_PageView]) -> Non
         setattr(analysis, attr, line)
 
     total = CostLine(key="total_cost", label="Total cost of the project")
+    subtotals = [L.SUBTOTAL_LAND, L.SUBTOTAL_DEVELOPMENT]
     if split:
         total.estimated = _first_money(views, L.TOTAL_ESTIMATED, before=boundary,
-                                       reach_factor=_TOTALS_REACH) or Value()
+                                       reach_factor=_TOTALS_REACH, not_on=subtotals) or Value()
         total.incurred = _first_money(views, L.TOTAL_INCURRED, after=boundary,
                                       before=receivables,
-                                      reach_factor=_TOTALS_REACH) or Value()
+                                      reach_factor=_TOTALS_REACH, not_on=subtotals) or Value()
     else:
         total.estimated = _first_money(views, L.TOTAL_ESTIMATED,
                                        reach_factor=_TOTALS_REACH) or Value()
@@ -481,16 +485,21 @@ def _fill_cost_line(line: CostLine, views: list[_PageView], pattern: re.Pattern,
         # An ordinary line item's amount is never many lines from its label,
         # even inside one tall ruled block; a sub-total's can be.
         max_lines = 3.5 if reach_factor < _TOTALS_REACH else float("inf")
+        others = _other_item_labels(pattern) if reach_factor < _TOTALS_REACH else None
         windows = {"estimated": {"before": boundary},
                    "incurred": {"after": boundary, "before": receivables}}
         for basis, window in windows.items():
+            # Items that are usually left blank must not borrow from above.
+            often_blank = line.key in ("additional_items", "construction_permitted")
             found = _first_money(views, pattern, reach_factor=reach_factor,
-                                 max_lines=max_lines, **window)
+                                 max_lines=max_lines, not_on=others,
+                                 below_only=often_blank, **window)
             # In a tall block the amount can sit further below its label. Only
             # look there if nothing is nearer, and never on another item's line.
-            if found is None and reach_factor < _TOTALS_REACH:
+            # Nor are they looked for further down.
+            if found is None and reach_factor < _TOTALS_REACH and not often_blank:
                 found = _first_money(views, pattern, reach_factor=reach_factor, max_lines=5.5,
-                                     not_on=_other_item_labels(pattern), **window)
+                                     not_on=others, below_only=True, **window)
             setattr(line, basis, found or Value())
         return
 
@@ -576,7 +585,8 @@ def _row_values(view: _PageView, row: Row, label_pattern: re.Pattern,
                 allow_plain_numbers: bool = False,
                 reach_factor: float = 1.2,
                 max_lines: float = float("inf"),
-                not_on: Optional[list[re.Pattern]] = None) -> list[Value]:
+                not_on: Optional[list[re.Pattern]] = None,
+                below_only: bool = False) -> list[Value]:
     """Values belonging to a label, left-to-right.
 
     Looks in the label's enclosing cell (or vertical window), not just
@@ -594,8 +604,12 @@ def _row_values(view: _PageView, row: Row, label_pattern: re.Pattern,
     for word in view.context_words(row, reach_factor=reach_factor):
         if word.x1 <= label_x or abs(word.cy - center) > limit:
             continue
-        if not_on and (word.cy < center or any(
-                p.search(r.text) for r in view.rows if r.y0 <= word.cy <= r.y1 for p in not_on)):
+        if below_only and word.cy < center - 0.6 * view.line_height:  # same line is fine
+            continue
+        # A figure on another cost item's own line belongs to that item.
+        if not_on and any(
+                p.search(r.text) and not label_pattern.search(r.text)
+                for r in view.rows if r.y0 <= word.cy <= r.y1 for p in not_on):
             continue
         text = word.text.strip()
         if is_money(text) or (allow_plain_numbers and is_numeric(text)):
@@ -641,7 +655,8 @@ def _first_money(views: list[_PageView], pattern: re.Pattern,
                  before: Optional[_Anchor] = None,
                  reach_factor: float = 1.2,
                  max_lines: float = float("inf"),
-                 not_on: Optional[list[re.Pattern]] = None) -> Optional[Value]:
+                 not_on: Optional[list[re.Pattern]] = None,
+                 below_only: bool = False) -> Optional[Value]:
     """First money value on a row matching `pattern`, within a (page, y) window.
 
     The window is positional rather than page-based so a section
@@ -657,7 +672,8 @@ def _first_money(views: list[_PageView], pattern: re.Pattern,
             if not pattern.search(row.text):
                 continue
             values = _row_values(view, row, pattern, reach_factor=reach_factor,
-                                 max_lines=max_lines, not_on=not_on)
+                                 max_lines=max_lines, not_on=not_on,
+                                 below_only=below_only)
             if values:
                 return values[0]
     return None
@@ -766,6 +782,7 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
         analysis.sold_rows = (
             _rows_between(views, annexure_a, annexure_b, min_money=2) if annexure_a
             else _rows_between(views, sold_start, end, min_money=2))
+        analysis.sold_rows, analysis.sold_subtotals = _split_off_subtotals(analysis.sold_rows)
         printed = _printed_total_row(views, sold_start, end)
         if printed:
             analysis.sold_totals = printed
@@ -870,6 +887,7 @@ def _rows_between(views: list[_PageView], start: _Anchor, end: Optional[_Anchor]
                 continue
             in_section.append((view, row))
 
+    in_section = [(view, _regrouped(row)) for view, row in in_section]
     bounds = money_column_bounds([row for _, row in in_section])
     parsed: list[tuple[_PageView, Row, UnitRow]] = []
     for view, row in in_section:
@@ -879,6 +897,7 @@ def _rows_between(views: list[_PageView], start: _Anchor, end: Optional[_Anchor]
     if unsold:
         parsed = _with_unreadable_valuations(in_section, parsed)
     _tidy_prefixed_flats(parsed)
+    _assign_letter_wings(parsed)
     _reread_doubtful_cells(parsed, check_amounts=not unsold)
     return [unit_row for _, _, unit_row in parsed]
 
@@ -970,6 +989,86 @@ def _area_from_column(view: _PageView, row: Row, unit_row: UnitRow,
         if left <= (word.x0 + word.x1) / 2 <= right and re.fullmatch(r"\d{2,4}", text):
             unit_row.carpet_area = f"{text[:2]}.{text[2:]}" if len(text) == 4 else text
             return
+
+
+def _regrouped(row: Row) -> Row:
+    """Amounts some filings print with no commas at all ("12726000")."""
+    words = [
+        Word(f"{int(w.text):,}", w.confidence, w.x0, w.y0, w.x1, w.y1)
+        if re.fullmatch(r"[1-9]\d{5,9}", w.text.strip()) else w
+        for w in row.words
+    ]
+    return Row(words=words, y0=row.y0, y1=row.y1)
+
+
+def _assign_letter_wings(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
+    """A wing column holding just "A", "B", ... to the left of the flat number."""
+    letters: list[tuple[UnitRow, str]] = []
+    spans: dict[int, list[tuple[int, int]]] = {}
+    unread: list[tuple[_PageView, Row, UnitRow]] = []
+    for view, row, unit_row in parsed:
+        if unit_row.wing or not unit_row.unit_number:
+            continue
+        words = sorted(row.words, key=lambda w: w.x0)
+        at = next((w.x0 for w in words if w.text.strip(" |[](){}.") == unit_row.unit_number), None)
+        found = [w for w in words if at is not None and w.x1 <= at
+                 and re.fullmatch(r"[A-H]", w.text.strip(" |[](){}."))]
+        if found:
+            letters.append((unit_row, found[-1].text.strip(" |[](){}.")))
+            spans.setdefault(view.number, []).append((found[-1].x0, found[-1].x1))
+        else:
+            unread.append((view, row, unit_row))
+    if len(letters) < 0.6 * len(parsed):
+        return  # stray letters, not a column
+    for unit_row, letter in letters:
+        unit_row.wing = letter
+    # Read the letter's cell on its own where the page read missed or mangled it.
+    for view, row, unit_row in unread:
+        xs = spans.get(view.number)
+        if not xs or view.page.gray is None:
+            continue
+        centre, half = (row.y0 + row.y1) / 2, 0.75 * view.line_height
+        text = ocr.read_text(view.page.gray, (
+            np.median([x0 for x0, _ in xs]) - 20, centre - half,
+            np.median([x1 for _, x1 in xs]) + 20, centre + half)).strip(" |[](){}._-")
+        if re.fullmatch(r"[A-H]", text):
+            unit_row.wing = text
+
+
+def _split_off_subtotals(rows: list[UnitRow]) -> tuple[list[UnitRow], list[dict]]:
+    """Separate a wing's total line, which has amounts but no flat, from the units.
+
+    An area total printed beside a block's last row ("1,173.53") goes with
+    that block's total.
+    """
+    units: list[UnitRow] = []
+    subtotals: list[dict] = []
+    block: list[UnitRow] = []
+    for row in rows:
+        largest = max((float(r.consideration) for r in block if r.consideration), default=None)
+        is_total = (
+            row.unit_number is None and row.wing is None and row.remarks is None
+            and row.consideration is not None and largest is not None
+            and float(row.consideration) > 3 * largest
+        )
+        if not is_total:
+            units.append(row)
+            block.append(row)
+            continue
+        area = next((t for t in (
+            normalize_amount(c) for c in row.raw_cells
+            if re.fullmatch(r"\d{1,2},\d{3}(\.\d{2})?", c)) if t and float(t) < 100000), None)
+        area = area or next((t for r in block for t in (
+            normalize_amount(c) for c in r.raw_cells
+            if re.fullmatch(r"\d{1,2},\d{3}\.\d{2}", c)) if t and float(t) < 100000), None)
+        wings = [r.wing for r in block if r.wing]
+        subtotals.append({
+            "wing": max(wings, key=wings.count) if wings else None,
+            "carpet_area": area, "consideration": row.consideration,
+            "received": row.received, "balance": row.balance, "page": row.page,
+        })
+        block = []
+    return units, subtotals
 
 
 _AMOUNTS = ("consideration", "received", "balance")
@@ -1197,13 +1296,26 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
     # "37.81,133" and "77.165": in an amount, a point before three digits is a comma.
     row = Row(words=[_with_grouping(w) for w in row.words], y0=row.y0, y1=row.y1)
     # "60,13" is a carpet area with its point read as a comma, not an amount.
-    money = [w for w in row.money_words() if not re.fullmatch(r"\d{2,3},\d{2}", w.text.strip())]
+    money = [w for w in row.money_words()
+             if not re.fullmatch(r"\d{2,3},\d{2}|\d{1,2},\d{3}\.\d{2}", w.text.strip())
+             or (unsold and "," in w.text and len(w.text) > 8)]
     if len(money) < min_money:
         return None
     if re.search(r"\bTOTAL\b", row.text, re.IGNORECASE):
         return None  # printed totals are handled separately
 
+    if not unsold and len(money) >= 3:
+        head = [float(normalize_amount(w.text) or 0) for w in money[:3]]
+        if 0 < head[0] < 10000 and min(head[1:]) > 100000:
+            money = money[1:]
     first_money_x = min((w.x0 for w in money), default=float("inf"))
+    # Two amounts and a dash ("1,810,800  1,810,800  -") are three columns:
+    # without the dash the figures would slide one heading to the right.
+    if len(money) == 2 and not unsold:
+        dashes = [w for w in row.words
+                  if w.x0 > first_money_x and re.fullmatch(r"-{1,3}", w.text.strip(" |.[]"))]
+        if dashes:
+            money = sorted(money + dashes[-1:], key=lambda w: w.x0)
     identity = [w for w in sorted(row.words, key=lambda w: w.x0) if w.x1 <= first_money_x]
 
     wing_word = next((w for w in identity if _WING_RE.match(w.text.strip(" |'‘’\".,"))), None)
@@ -1242,6 +1354,10 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
         # drop the first value entirely.
         amounts = [_amount(w) for w in money]
         consideration, received, balance = amounts[-3:]
+    elif (len(money) == 2 and len({_amount(w) for w in money}) == 1
+          and not any(re.fullmatch(r"-{1,3}", w.text.strip()) for w in row.words)
+          and len(bounds) < 3):
+        consideration, received, balance = _amount(money[0]), _amount(money[1]), None
     elif len(bounds) >= 3:
         # An incomplete row is where columns matter: they reveal *which*
         # cell is missing, instead of letting the remaining values shift
@@ -1329,6 +1445,20 @@ def _extract_reconciliation(analysis: Form3Analysis, views: list[_PageView]) -> 
                     confidence=marker.confidence, status="found")
                 return
 
+    # Where the 70% and 100% cases are separate lines, the one given an amount applies.
+    for view in scope:
+        filled = []
+        for percent, wording in (("70", r"greater\s+than\s+1"), ("100", r"lesser\s+than\s+1")):
+            for _, row in view.find_rows(re.compile(wording, re.IGNORECASE), skip_claimed=False):
+                band = view.band_for(row)
+                if band and any(is_money(w.text) for w in band.words):
+                    filled.append(percent)
+        if len(filled) == 1:
+            analysis.deposit_rule_percent = Value(
+                amount=filled[0], raw_text=f"{filled[0]}%", page=view.number,
+                confidence=view.confidence, status="found")
+            return
+
     for view in scope:
         match = L.DEPOSIT_RULE_RE.search(view.page.text)
         if match:
@@ -1405,7 +1535,7 @@ def _extract_bank_and_finance(analysis: Form3Analysis, views: list[_PageView]) -
                     previous = label
                 if len(money) < 1 or len(label) < 6:
                     continue
-                if not re.search(r"funds|receipts|borrowed|own|total", label, re.IGNORECASE):
+                if not re.search(r"funds|receipts?|borrowed|own|total", label, re.IGNORECASE):
                     continue
                 # A blank column must stay blank, not shift the others left.
                 if len(money) == 3:
@@ -1452,6 +1582,17 @@ def _extract_bank_accounts(analysis: Form3Analysis, views: list[_PageView]) -> N
                 elif words and NIL_RE.match(words[-1].text.strip(" |")):
                     account[key] = "-"
 
+    # The account's own block is more reliable than a "Deposits" found anywhere
+    # ("security deposits" sits in the cost tables).
+    if len(analysis.bank_accounts) == 1:
+        account = analysis.bank_accounts[0]
+        for attr, key in (("bank_deposits", "deposits"), ("bank_withdrawals", "withdrawals"),
+                          ("bank_closing_balance", "closing")):
+            if account[key] is not None:
+                setattr(analysis, attr, Value(
+                    amount=None if account[key] == "-" else account[key], raw_text=account[key],
+                    page=account["page"], status="found"))
+
     if len(analysis.bank_accounts) > 1:
         # No single printed figure answers "deposits" then, and taking one
         # account's deposits with another's closing balance would be wrong.
@@ -1465,7 +1606,7 @@ def _extract_bank_accounts(analysis: Form3Analysis, views: list[_PageView]) -> N
 
 def _extract_ca_comments(analysis: Form3Analysis, views: list[_PageView]) -> None:
     """Table G: one ruled cell per comment."""
-    start = _find_anchor(views, re.compile(r"Comments\s*/?\s*Observations", re.IGNORECASE))
+    start = _find_anchor(views, re.compile(r"Comments?\s*/?\s*Observations?\s+of", re.IGNORECASE))
     if not start:
         return
     end = re.compile(r"(?i:Yours\s+Faithfully|Agreed\s+and|Signature\s+of)|^\W*For\s+[A-Z]")
@@ -1651,8 +1792,13 @@ def _letterhead_address(view: _PageView) -> Optional[Value]:
     edge = last[start].x0 - 1.5 * view.line_height
     blocks = [[w for w in words if w.x0 >= edge] for words in reversed(lines)]
     text = " ".join(w.text for block in blocks for w in block)
+    blocks = [b for b in blocks if not re.search(
+        r"chartered|&\s*associates|&\s*co\b", " ".join(w.text for w in b), re.IGNORECASE)]
     used = [w for block in blocks for w in block]
-    again = ocr.read_text(view.page.gray, (
+    if not used:
+        return None
+    text = " ".join(w.text for w in used)
+    again = not text.isascii() and ocr.read_text(view.page.gray, (
         edge, min(w.y0 for w in used) - 6, max(w.x1 for w in used) + 10, max(w.y1 for w in used) + 6))
     if again:
         text = " ".join(again.split())
