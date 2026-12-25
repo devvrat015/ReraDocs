@@ -16,6 +16,7 @@ from .grid import (
     empty_band_ranges, is_money, is_numeric, normalize_amount,
     rows_from_rules,
 )
+from .cost_tables import DEVELOPMENT_KEYS, LAND_KEYS, read_cost_tables
 from .unit_tables import read_tables
 from .schema import CostLine, Form3Analysis, Section, UnitRow, Value
 from .validate import run_checks
@@ -480,104 +481,27 @@ def _extract_header_from_compliance_sentence(analysis: Form3Analysis, views: lis
 # --- cost tables -----------------------------------------------------------
 
 def _extract_cost_tables(analysis: Form3Analysis, views: list[_PageView]) -> None:
-    split = analysis.layout_style == "split_tables"
-    boundary = _find_anchor(views, L.TABLE_B_HEADING) if split else None
-    receivables = _find_anchor(views, L.TABLE_C_HEADING)
+    merged = analysis.layout_style != "split_tables"
+    incurred = None if merged else _find_anchor(views, L.TABLE_B_HEADING)
+    # The cost tables are over once the withdrawal summary, Table C or D begins.
+    stops = [_find_anchor(views, pattern) for pattern in
+             (L.TABLE_C_HEADING, L.TABLE_D_HEADING, *(p for _, _, p in L.SUMMARY_FIELDS))]
+    end = min((a for a in stops if a and a.y > 0 and (incurred is None or incurred < a)),
+              default=None)
+    lines = read_cost_tables(views, merged,
+                             (incurred.page, incurred.y) if incurred else None,
+                             (end.page, end.y) if end else None)
 
-    definitions = L.LAND_COST_LINES + L.DEVELOPMENT_COST_LINES
-    for key, label, pattern in definitions:
-        line = CostLine(key=key, label=label)
-        # The land value's label wraps, with the amount beside its second line.
-        _fill_cost_line(line, views, pattern, split, boundary, receivables,
-                        reach_factor=2.2 if key == "land_value_asr" else 1.2)
-        if line.estimated.found or line.incurred.found:
-            analysis.cost_lines.append(line)
-
-    # Sub-total and total rows get a wider vertical reach than ordinary
-    # line items: both templates print the sub-total amount a line or
-    # two *above* its own label, at the foot of the block it totals.
-    for attr, pattern, label in (
-        ("subtotal_land", L.SUBTOTAL_LAND, "Sub-total of land cost"),
-        ("subtotal_development", L.SUBTOTAL_DEVELOPMENT, "Sub-total of development cost"),
-    ):
-        line = CostLine(key=attr, label=label)
-        _fill_cost_line(line, views, pattern, split, boundary, receivables,
-                        reach_factor=_TOTALS_REACH)
-        setattr(analysis, attr, line)
-
-    total = CostLine(key="total_cost", label="Total cost of the project")
-    subtotals = [L.SUBTOTAL_LAND, L.SUBTOTAL_DEVELOPMENT]
-    if split:
-        total.estimated = _first_money(views, L.TOTAL_ESTIMATED, before=boundary,
-                                       reach_factor=_TOTALS_REACH, not_on=subtotals) or Value()
-        total.incurred = _first_money(views, L.TOTAL_INCURRED, after=boundary,
-                                      before=receivables,
-                                      reach_factor=_TOTALS_REACH, not_on=subtotals) or Value()
-    else:
-        total.estimated = _first_money(views, L.TOTAL_ESTIMATED,
-                                       reach_factor=_TOTALS_REACH) or Value()
-        total.incurred = _first_money(views, L.TOTAL_INCURRED,
-                                      reach_factor=_TOTALS_REACH) or Value()
-        if not total.incurred.found:
-            # "Total Estimated Cost / Cost Incurred": one row, both columns.
-            for view in views:
-                for _, row in view.find_rows(L.TOTAL_ESTIMATED, skip_claimed=False):
-                    amounts = row.money_words()
-                    if len(amounts) == 2 and not total.incurred.found:
-                        total.estimated, total.incurred = (
-                            Value(amount=normalize_amount(w.text), raw_text=w.text,
-                                  page=view.number, confidence=w.confidence, status="found")
-                            for w in amounts)
-    analysis.total_cost = total
-    _reread_cost_lines(analysis, views)
+    analysis.cost_lines = [
+        lines[key] for key in LAND_KEYS + DEVELOPMENT_KEYS
+        if key in lines and (lines[key].estimated.found or lines[key].incurred.found)
+    ]
+    for key, label in (("subtotal_land", "Sub-total of land cost"),
+                       ("subtotal_development", "Sub-total of development cost"),
+                       ("total_cost", "Total cost of the project")):
+        setattr(analysis, key, lines.get(key) or CostLine(key=key, label=label))
     _flag_duplicate_amounts(analysis)
-
-
-def _fill_cost_line(line: CostLine, views: list[_PageView], pattern: re.Pattern,
-                    split: bool, boundary: Optional[_Anchor],
-                    receivables: Optional[_Anchor],
-                    reach_factor: float = 1.2) -> None:
-    if split:
-        # An ordinary line item's amount is never many lines from its label,
-        # even inside one tall ruled block; a sub-total's can be.
-        max_lines = 3.5 if reach_factor < _TOTALS_REACH else float("inf")
-        others = _other_item_labels(pattern) if reach_factor < _TOTALS_REACH else None
-        windows = {"estimated": {"before": boundary},
-                   "incurred": {"after": boundary, "before": receivables}}
-        for basis, window in windows.items():
-            # Items that are usually left blank must not borrow from above.
-            often_blank = line.key in ("additional_items", "construction_permitted")
-            found = _first_money(views, pattern, reach_factor=reach_factor,
-                                 max_lines=max_lines, not_on=others,
-                                 below_only=often_blank, **window)
-            # In a tall block the amount can sit further below its label. Only
-            # look there if nothing is nearer, and never on another item's line.
-            # Nor are they looked for further down.
-            if found is None and reach_factor < _TOTALS_REACH and not often_blank:
-                found = _first_money(views, pattern, reach_factor=reach_factor, max_lines=5.5,
-                                     not_on=others, below_only=True, **window)
-            setattr(line, basis, found or Value())
-        return
-
-    # Merged layout: the same row carries both columns. Where the page's
-    # column positions are known, place each value by column -- reading
-    # them left-to-right files a lone incurred figure as the estimate.
-    for view in views:
-        columns = _cost_columns(view)
-        for _, row in _label_rows(view, pattern, columns):
-            placed = _values_by_column(view, row, pattern, columns) if columns else None
-            if placed:
-                line.estimated, line.incurred = placed
-                return
-            if columns:
-                continue
-            values = _row_values(view, row, pattern, reach_factor=reach_factor)
-            if not values:
-                continue
-            line.estimated = values[0]
-            if len(values) > 1:
-                line.incurred = values[1]
-            return
+    _reread_cost_lines(analysis, views)
 
 
 def _reread_cost_lines(analysis: Form3Analysis, views: list[_PageView]) -> None:
@@ -586,11 +510,10 @@ def _reread_cost_lines(analysis: Form3Analysis, views: list[_PageView]) -> None:
     One new reading is accepted only if it alone makes the column add up,
     so nothing is calculated into a line.
     """
-    groups = ((L.LAND_COST_LINES, analysis.subtotal_land),
-              (L.DEVELOPMENT_COST_LINES, analysis.subtotal_development))
+    groups = ((LAND_KEYS, analysis.subtotal_land),
+              (DEVELOPMENT_KEYS, analysis.subtotal_development))
     by_number = {view.number: view for view in views}
-    for definitions, subtotal in groups:
-        keys = {key for key, _, _ in definitions}
+    for keys, subtotal in groups:
         lines = {line.key: line for line in analysis.cost_lines if line.key in keys}
         for basis in ("estimated", "incurred"):
             target = getattr(subtotal, basis).amount
@@ -613,7 +536,10 @@ def _reread_cost_lines(analysis: Form3Analysis, views: list[_PageView]) -> None:
             fixes = []
             for key, value in values.items():
                 view = by_number.get(value.page)
-                word = view and next((w for w in view.page.words if w.text.strip() == value.raw_text), None)
+                # A figure read in two pieces starts with its first piece.
+                word = view and next(
+                    (w for w in view.page.words if w.text.strip() == value.raw_text
+                     or (len(w.text) >= 4 and value.raw_text.startswith(w.text.strip() + ","))), None)
                 if word is None or view.page.gray is None:
                     continue
                 # The wide crop catches a figure the page read split in two.
@@ -628,103 +554,6 @@ def _reread_cost_lines(analysis: Form3Analysis, views: list[_PageView]) -> None:
             if len({(key, amount) for key, amount, _ in fixes}) == 1:
                 key, amount, text = fixes[0]
                 values[key].amount, values[key].raw_text = amount, text
-
-
-def _label_rows(view: _PageView, pattern: re.Pattern,
-                columns: Optional[tuple[float, float]]):
-    """Rows carrying a label, including one wrapped onto the following line."""
-    yield from view.find_rows(pattern, skip_claimed=False)
-    edge = columns[0] - abs(columns[1] - columns[0]) / 2 if columns else float("inf")
-
-    def label(row: Row) -> str:
-        return " ".join(w.text for w in sorted(row.words, key=lambda w: w.x0)
-                        if w.x1 < edge and not is_money(w.text) and not _nil_word(w))
-
-    for index, (row, following) in enumerate(zip(view.rows, view.rows[1:])):
-        if pattern.search(row.text) or pattern.search(following.text):
-            continue
-        if pattern.search(f"{label(row)} {label(following)}"):
-            yield index, row
-
-
-def _other_item_labels(pattern: re.Pattern) -> list[re.Pattern]:
-    """The labels of every cost item except the one `pattern` names."""
-    items = [p for _, _, p in L.LAND_COST_LINES + L.DEVELOPMENT_COST_LINES]
-    return [p for p in items + [L.SUBTOTAL_LAND, L.SUBTOTAL_DEVELOPMENT] if p is not pattern]
-
-
-def _cost_columns(view: _PageView) -> Optional[tuple[float, float]]:
-    """x-centres of the Estimated and Incurred columns, from a sub-total row."""
-    for pattern in (L.SUBTOTAL_LAND, L.SUBTOTAL_DEVELOPMENT):
-        for _, row in view.find_rows(pattern, skip_claimed=False):
-            # The row itself, or failing that its ruled cell (the figures
-            # are often printed a little above the label).
-            for source in (row, view.band_for(row)):
-                if source is None:
-                    continue
-                amounts = sorted((w for w in source.words if is_money(w.text)),
-                                 key=lambda w: w.cx)
-                if len(amounts) == 2:
-                    return amounts[0].cx, amounts[1].cx
-    return None
-
-
-def _values_by_column(view: _PageView, row: Row, label_pattern: re.Pattern,
-                      columns: tuple[float, float]) -> Optional[tuple[Value, Value]]:
-    """(estimated, incurred) from the label's ruled row, by column position.
-
-    Inside a known amount column an ungrouped figure ("60000000", "0")
-    is unambiguously an amount, so it is accepted here.
-    """
-    band = view.band_for(row)
-    half = abs(columns[1] - columns[0]) / 2
-    label_x = _label_end_x(row, label_pattern)
-    # A row stretched over several lines is anchored by its first one.
-    centre_y = min((row.y0 + row.y1) / 2, row.y0 + 0.6 * view.line_height)
-
-    def in_columns(word: Word) -> bool:
-        return (word.x1 > label_x and any(abs(word.cx - c) < half for c in columns)
-                and (is_money(word.text) or is_numeric(word.text) or _nil_word(word)))
-
-    # The figures printed beside the label (or a wrapped line below it) come
-    # first; a tall ruled cell may hold several items' figures.
-    # An item's figures can sit anywhere down to where the next item starts.
-    others = _other_item_labels(label_pattern)
-    following = next((r.y0 for r in view.rows
-                      if r.y0 > row.y1 and any(p.search(r.text) for p in others)
-                      and not label_pattern.search(r.text)), None)
-    reach = 2.2 * view.line_height
-    if following is not None:
-        reach = max(reach, min(following - centre_y, 6 * view.line_height) - 0.3 * view.line_height)
-    near = [w for w in view.page.words if in_columns(w)
-            and -0.8 * view.line_height <= w.cy - centre_y <= reach]
-    if near:
-        first = min(w.cy for w in near)
-        pool = [w for w in near if w.cy <= first + 0.6 * view.line_height]
-    elif band is not None and band.y1 - band.y0 <= 30 * view.line_height:
-        # A ruled cell of ordinary size; one spanning the page says nothing.
-        pool = [w for w in band.words
-                if in_columns(w) and w.cy >= centre_y - 1.2 * view.line_height]
-    else:
-        pool = []
-
-    found: list[Value] = []
-    for centre in columns:
-        cell = [w for w in pool if abs(w.cx - centre) < half]
-        figures = [w for w in cell if not _nil_word(w)]
-        if not cell:
-            found.append(Value())
-            continue
-        word = max(figures or cell, key=lambda w: len(w.text))
-        found.append(Value(
-            amount=normalize_amount(word.text) if figures else None,
-            raw_text=word.text.strip(), page=view.number,
-            confidence=word.confidence, status="found"))
-    return (found[0], found[1]) if any(v.status == "found" for v in found) else None
-
-
-def _nil_word(word: Word) -> bool:
-    return bool(re.fullmatch(r"NIL|N\.?A\.?", word.text.strip(" |"), re.IGNORECASE))
 
 
 def _label_end_x(row: Row, label_pattern: re.Pattern) -> float:
@@ -742,10 +571,7 @@ def _label_end_x(row: Row, label_pattern: re.Pattern) -> float:
 
 def _row_values(view: _PageView, row: Row, label_pattern: re.Pattern,
                 allow_plain_numbers: bool = False,
-                reach_factor: float = 1.2,
-                max_lines: float = float("inf"),
-                not_on: Optional[list[re.Pattern]] = None,
-                below_only: bool = False) -> list[Value]:
+                reach_factor: float = 1.2) -> list[Value]:
     """Values belonging to a label, left-to-right.
 
     Looks in the label's enclosing cell (or vertical window), not just
@@ -757,18 +583,10 @@ def _row_values(view: _PageView, row: Row, label_pattern: re.Pattern,
     label_x = _label_end_x(row, label_pattern)
     center = (row.y0 + row.y1) / 2
 
-    limit = max_lines * view.line_height
     numeric: list[Word] = []
     nil_markers: list[Word] = []
     for word in view.context_words(row, reach_factor=reach_factor):
-        if word.x1 <= label_x or abs(word.cy - center) > limit:
-            continue
-        if below_only and word.cy < center - 0.6 * view.line_height:  # same line is fine
-            continue
-        # A figure on another cost item's own line belongs to that item.
-        if not_on and any(
-                p.search(r.text) and not label_pattern.search(r.text)
-                for r in view.rows if r.y0 <= word.cy <= r.y1 for p in not_on):
+        if word.x1 <= label_x:
             continue
         text = word.text.strip()
         if is_money(text) or (allow_plain_numbers and is_numeric(text)):
@@ -808,37 +626,6 @@ def _row_values(view: _PageView, row: Row, label_pattern: re.Pattern,
                             confidence=word.confidence, status="found"))
     return values
 
-
-def _first_money(views: list[_PageView], pattern: re.Pattern,
-                 after: Optional[_Anchor] = None,
-                 before: Optional[_Anchor] = None,
-                 reach_factor: float = 1.2,
-                 max_lines: float = float("inf"),
-                 not_on: Optional[list[re.Pattern]] = None,
-                 below_only: bool = False) -> Optional[Value]:
-    """First money value on a row matching `pattern`, within a (page, y) window.
-
-    The window is positional rather than page-based so a section
-    boundary falling part-way down a page splits that page correctly.
-    """
-    for view in views:
-        for row in view.rows:
-            position = _position_of(view, row)
-            if after is not None and position < after:
-                continue
-            if before is not None and not (position < before):
-                continue
-            if not pattern.search(row.text):
-                continue
-            values = _row_values(view, row, pattern, reach_factor=reach_factor,
-                                 max_lines=max_lines, not_on=not_on,
-                                 below_only=below_only)
-            if values:
-                return values[0]
-    return None
-
-
-_TOTALS_REACH = 3.0
 
 
 def _flag_duplicate_amounts(analysis: Form3Analysis) -> None:
