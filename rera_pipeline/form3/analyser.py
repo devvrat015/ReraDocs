@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import difflib
-import itertools
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -13,10 +12,11 @@ from .. import ocr
 from ..ocr import Word
 from . import labels as L
 from .grid import (
-    NIL_RE, PERCENT_RE, Row, assign_to_columns, build_rows, detect_rules,
-    empty_band_ranges, is_money, is_numeric, money_column_bounds, normalize_amount,
+    NIL_RE, PERCENT_RE, Row, build_rows, detect_rules,
+    empty_band_ranges, is_money, is_numeric, normalize_amount,
     rows_from_rules,
 )
+from .unit_tables import read_tables
 from .schema import CostLine, Form3Analysis, Section, UnitRow, Value
 from .validate import run_checks
 
@@ -938,10 +938,10 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
 
     if sold_start:
         end = unsold_start or recon_start
-        analysis.sold_rows = (
-            _rows_between(views, annexure_a, annexure_b, min_money=2) if annexure_a
-            else _rows_between(views, sold_start, end, min_money=2))
-        analysis.sold_rows, analysis.sold_subtotals = _split_off_subtotals(analysis.sold_rows)
+        table = read_tables(
+            _lines_between(views, annexure_a, annexure_b) if annexure_a
+            else _lines_between(views, sold_start, end), unsold=False)
+        analysis.sold_rows, analysis.sold_subtotals = table.rows, table.subtotals
         printed = _printed_total_row(views, sold_start, end)
         if printed:
             analysis.sold_totals = printed
@@ -954,8 +954,8 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
         # balance triple of the sold table.
         if annexure_b:
             unsold_start, end = annexure_b, None
-        analysis.unsold_rows = _rows_between(views, unsold_start, end,
-                                             min_money=1, unsold=True)
+        analysis.unsold_rows = read_tables(
+            _lines_between(views, unsold_start, end), unsold=True).rows
         total = _printed_total_row(views, unsold_start, end, count=1)
         if total:
             analysis.unsold_totals = total
@@ -1026,348 +1026,15 @@ def _warn_if_rows_incomplete(analysis: Form3Analysis) -> None:
     )
 
 
-def _rows_between(views: list[_PageView], start: _Anchor, end: Optional[_Anchor],
-                  min_money: int, unsold: bool = False) -> list[UnitRow]:
-    """Read a receivables table using column positions fixed across the section.
-
-    Column x-ranges are computed once from every row in the section,
-    then each row's values are placed into those columns. Reading
-    values positionally per row instead (first money = consideration,
-    last = balance) corrupts every row where OCR dropped a cell,
-    because the remaining values shift along one slot.
-    """
-    in_section: list[tuple[_PageView, Row]] = []
-    for view in views:
-        for row in view.rows:
-            position = _position_of(view, row)
-            if position < start:
-                continue
-            if end is not None and not (position < end):
-                continue
-            in_section.append((view, row))
-
-    in_section = [(view, _regrouped(row)) for view, row in in_section]
-    bounds = money_column_bounds([row for _, row in in_section])
-    parsed: list[tuple[_PageView, Row, UnitRow]] = []
-    for view, row in in_section:
-        unit_row = _unit_row_from(view, row, bounds, min_money=min_money, unsold=unsold)
-        if unit_row is not None:
-            parsed.append((view, row, unit_row))
-    if unsold:
-        parsed = _with_unreadable_valuations(in_section, parsed)
-    _tidy_prefixed_flats(parsed)
-    _tidy_dashed_flats(parsed)
-    _name_building_lines(parsed)
-    _assign_letter_wings(parsed)
-    _reread_doubtful_cells(parsed, check_amounts=not unsold)
-    return [unit_row for _, _, unit_row in parsed]
-
-
-def _with_unreadable_valuations(
-    in_section: list[tuple[_PageView, Row]],
-    parsed: list[tuple[_PageView, Row, UnitRow]],
-) -> list[tuple[_PageView, Row, UnitRow]]:
-    """Add unsold rows skipped only because their one amount was garbled.
-
-    A row with a wing cell but no legible amount has the amount cell
-    re-read on its own, in the column the other rows put it.
-    """
-    spans: dict[int, list[tuple[int, int]]] = {}
-    for view, row, _ in parsed:
-        word = row.money_words()[-1]
-        spans.setdefault(view.number, []).append((word.x0, word.x1))
-    done = {id(row): (view, row, unit_row) for view, row, unit_row in parsed}
-
-    out: list[tuple[_PageView, Row, UnitRow]] = []
-    for view, row in in_section:
-        if id(row) in done:
-            out.append(done[id(row)])
-            continue
-        xs = spans.get(view.number)
-        if (not xs or view.page.gray is None
-                or not any(_WING_RE.match(w.text.strip()) for w in row.words)):
-            continue
-        box = (min(x0 for x0, _ in xs) - 8, row.y0 - 6, max(x1 for _, x1 in xs) + 8, row.y1 + 6)
-        readings = [t for t in ocr.read_number(view.page.gray, box) if is_money(t)]
-        if not readings:
-            continue
-        best = max(readings, key=readings.count)
-        amount_word = Word(best, 50.0, int(box[0]) + 8, row.y0, int(box[2]) - 8, row.y1)
-        words = [w for w in row.words if w.x1 <= amount_word.x0] + [amount_word]
-        unit_row = _unit_row_from(view, Row(words=words, y0=row.y0, y1=row.y1), [],
-                                  min_money=1, unsold=True)
-        if unit_row is not None:
-            out.append((view, row, unit_row))
-    return out
-
-
-def _tidy_prefixed_flats(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
-    """Where flats are numbered "GMT31406", hold every row to that shape.
-
-    A bare number there is the serial column, not a flat. A stray letter in
-    the prefix ("GMTS52106") is dropped when the digits are all present, or
-    read as the 5 it stands for when one digit is short.
-    """
-    shaped = [m.groups() for m in (
-        re.fullmatch(r"([A-Z]{2,4})-?(\d{3,6})", u.unit_number or "") for _, _, u in parsed) if m]
-    if len(shaped) < 0.5 * len(parsed) or not shaped:
-        return
-    prefix = max({p for p, _ in shaped}, key=[p for p, _ in shaped].count)
-    lengths = [len(d) for p, d in shaped if p == prefix]
-    digits = max(set(lengths), key=lengths.count)
-    for _, row, unit_row in parsed:
-        unit = unit_row.unit_number
-        if unit and unit.isdigit():
-            unit_row.unit_number = unit = None
-        if unit and re.fullmatch(rf"{prefix}\d{{{digits}}}", unit):
-            continue
-        for word in row.words:
-            text = word.text.strip(" |[](){}.~_-'\"").upper()
-            if not text.startswith(prefix):
-                continue
-            tail = text[len(prefix):]
-            if len(tail) == digits + 1 and tail.startswith("S"):
-                tail = tail[1:]
-            tail = tail.replace("S", "5")
-            if re.fullmatch(rf"\d{{{digits}}}", tail):
-                unit_row.unit_number, unit_row.granularity = prefix + tail, "unit"
-                break
-
-
-def _area_from_column(view: _PageView, row: Row, unit_row: UnitRow,
-                      xs: Optional[list[tuple[int, int]]]) -> None:
-    """A whole number sitting in the carpet-area column is still the area.
-
-    "49" is printed that way; "3459", among areas with two decimals, has
-    lost its point.
-    """
-    if not xs:
-        return
-    left = np.percentile([x0 for x0, _ in xs], 2) - 8
-    right = np.percentile([x1 for _, x1 in xs], 98) + 8
-    for word in row.words:
-        text = word.text.strip(" |[](){}")
-        if left <= (word.x0 + word.x1) / 2 <= right and re.fullmatch(r"\d{2,4}", text):
-            unit_row.carpet_area = f"{text[:2]}.{text[2:]}" if len(text) == 4 else text
-            return
-
-
-def _regrouped(row: Row) -> Row:
-    """Amounts some filings print with no commas at all ("12726000")."""
-    words = [
-        Word(f"{int(w.text):,}", w.confidence, w.x0, w.y0, w.x1, w.y1)
-        if re.fullmatch(r"[1-9]\d{5,9}", w.text.strip()) else w
-        for w in row.words
+def _lines_between(views: list[_PageView], start: _Anchor,
+                   end: Optional[_Anchor]) -> list[tuple[_PageView, Row]]:
+    """Every line from a table's heading to the next section, with its page."""
+    return [
+        (view, row) for view in views for row in view.rows
+        if not _position_of(view, row) < start
+        and (end is None or _position_of(view, row) < end)
     ]
-    return Row(words=words, y0=row.y0, y1=row.y1)
 
-
-def _assign_letter_wings(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
-    """A wing column holding just "A", "B", ... to the left of the flat number."""
-    letters: list[tuple[UnitRow, str]] = []
-    spans: dict[int, list[tuple[int, int]]] = {}
-    unread: list[tuple[_PageView, Row, UnitRow]] = []
-    for view, row, unit_row in parsed:
-        if unit_row.wing or not unit_row.unit_number:
-            continue
-        words = sorted(row.words, key=lambda w: w.x0)
-        at = next((w.x0 for w in words if w.text.strip(" |[](){}.") == unit_row.unit_number), None)
-        found = [w for w in words if at is not None and w.x1 <= at
-                 and re.fullmatch(r"[A-H]", w.text.strip(" |[](){}."))]
-        if found:
-            letters.append((unit_row, found[-1].text.strip(" |[](){}.")))
-            spans.setdefault(view.number, []).append((found[-1].x0, found[-1].x1))
-        else:
-            unread.append((view, row, unit_row))
-    if len(letters) < 0.6 * len(parsed):
-        return  # stray letters, not a column
-    for unit_row, letter in letters:
-        unit_row.wing = letter
-    # Read the letter's cell on its own where the page read missed or mangled it.
-    for view, row, unit_row in unread:
-        xs = spans.get(view.number)
-        if not xs or view.page.gray is None:
-            continue
-        centre, half = (row.y0 + row.y1) / 2, 0.75 * view.line_height
-        text = ocr.read_text(view.page.gray, (
-            np.median([x0 for x0, _ in xs]) - 20, centre - half,
-            np.median([x1 for _, x1 in xs]) + 20, centre + half)).strip(" |[](){}._-")
-        if re.fullmatch(r"[A-H]", text):
-            unit_row.wing = text
-
-
-def _split_off_subtotals(rows: list[UnitRow]) -> tuple[list[UnitRow], list[dict]]:
-    """Separate a wing's total line, which has amounts but no flat, from the units.
-
-    An area total printed beside a block's last row ("1,173.53") goes with
-    that block's total.
-    """
-    units: list[UnitRow] = []
-    subtotals: list[dict] = []
-    block: list[UnitRow] = []
-    for row in rows:
-        largest = max((float(r.consideration) for r in block if r.consideration), default=None)
-        is_total = (
-            row.unit_number is None and row.wing is None and row.remarks is None
-            and row.consideration is not None and largest is not None
-            and float(row.consideration) > 3 * largest
-        )
-        if not is_total:
-            units.append(row)
-            block.append(row)
-            continue
-        area = next((t for t in (
-            normalize_amount(c) for c in row.raw_cells
-            if re.fullmatch(r"\d{1,2},\d{3}(\.\d{2})?", c)) if t and float(t) < 100000), None)
-        area = area or next((t for r in block for t in (
-            normalize_amount(c) for c in r.raw_cells
-            if re.fullmatch(r"\d{1,2},\d{3}\.\d{2}", c)) if t and float(t) < 100000), None)
-        wings = [r.wing for r in block if r.wing]
-        subtotals.append({
-            "wing": max(wings, key=wings.count) if wings else None,
-            "carpet_area": area, "consideration": row.consideration,
-            "received": row.received, "balance": row.balance, "page": row.page,
-        })
-        block = []
-    return units, subtotals
-
-
-def _name_building_lines(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
-    """Where no line has a flat number, each line is a building: keep its name."""
-    if any(unit_row.unit_number for _, _, unit_row in parsed):
-        return
-    for view, row, unit_row in parsed:
-        area = next((w for w in row.words if w.text.strip(" |") == unit_row.carpet_area), None)
-        if area is None:
-            continue
-        band = view.band_for(row) or row
-        lines = [sorted(r.words, key=lambda w: w.x0) for r in view.rows
-                 if band.y0 <= (r.y0 + r.y1) / 2 < band.y1 and (r.y0 + r.y1) / 2 <= area.cy + view.line_height]
-        words = [w.text for line in (lines or [row.words]) for w in line
-                 if w.x1 <= area.x0 and re.search(r"[A-Za-z0-9]", w.text)
-                 and w.text not in ("I", "l")]  # a table rule read as a letter
-        if words and re.fullmatch(r"\d{1,2}", words[0].strip(" |.")):
-            unit_row.serial_no = words.pop(0).strip(" |.")
-        name = " ".join(words).strip(" |[]")
-        if re.search(r"[A-Za-z]{4}", name):
-            unit_row.remarks = name
-
-
-def _tidy_dashed_flats(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
-    """Where flats are numbered "A-2", re-read any row that lost that shape."""
-    shaped = [(view, row, unit_row) for view, row, unit_row in parsed
-              if re.fullmatch(r"[A-Z]-\d{1,3}", unit_row.unit_number or "")]
-    if len(shaped) < 0.6 * len(parsed):
-        return
-    spans: dict[int, list[tuple[int, int]]] = {}
-    for view, row, unit_row in shaped:
-        word = next((w for w in row.words if w.text.strip(" |[](){}.") == unit_row.unit_number), None)
-        if word:
-            spans.setdefault(view.number, []).append((word.x0, word.x1))
-    for view, row, unit_row in parsed:
-        xs = spans.get(view.number)
-        if re.fullmatch(r"[A-Z]-\d{1,3}", unit_row.unit_number or "") or not xs or view.page.gray is None:
-            continue
-        centre, half = (row.y0 + row.y1) / 2, 0.75 * view.line_height
-        for pad in (10, 20):
-            found = re.search(r"(?<![A-Za-z])([A-Za-z])-(\d{1,3})(?!\d)", ocr.read_text(view.page.gray, (
-                min(x0 for x0, _ in xs) - pad, centre - half,
-                max(x1 for _, x1 in xs) + pad, centre + half)))
-            if found:
-                unit_row.unit_number = f"{found.group(1).upper()}-{found.group(2)}"
-                unit_row.granularity = "unit"
-                break
-
-
-_AMOUNTS = ("consideration", "received", "balance")
-
-
-def _adds_up(consideration: Optional[str], received: Optional[str],
-             balance: Optional[str]) -> bool:
-    if consideration is None or (received is None and balance is None):
-        return False
-    return abs(float(consideration) - float(received or 0) - float(balance or 0)) <= 2
-
-
-def _reread_doubtful_cells(parsed: list[tuple[_PageView, Row, UnitRow]],
-                           check_amounts: bool) -> None:
-    """Re-read single cells of rows that visibly went wrong.
-
-    A new reading is accepted only when the row then proves it: the three
-    amounts add up, the area looks like an area, the serial number fits
-    between its neighbours. Nothing is ever calculated into a row.
-    """
-    # Column positions come from the rows that did read cleanly, per page.
-    spans: dict[tuple[int, str], list[tuple[int, int]]] = {}
-    for view, row, unit_row in parsed:
-        money = row.money_words()
-        if len(money) == 3 and _adds_up(*(getattr(unit_row, k) for k in _AMOUNTS)):
-            for name, word in zip(_AMOUNTS, money):
-                spans.setdefault((view.number, name), []).append((word.x0, word.x1))
-        for name, value in (("carpet_area", unit_row.carpet_area),
-                            ("serial_no", unit_row.serial_no),
-                            ("unit_number", unit_row.unit_number)):
-            word = next((w for w in row.words if value and w.text.strip(" |[](){}.~_-") == value),
-                        None)
-            if word:
-                spans.setdefault((view.number, name), []).append((word.x0, word.x1))
-
-    def reread(view: _PageView, row: Row, name: str) -> list[str]:
-        xs = spans.get((view.number, name))
-        if not xs or view.page.gray is None:
-            return []
-        left = np.percentile([x0 for x0, _ in xs], 2) - 8
-        right = np.percentile([x1 for _, x1 in xs], 98) + 8
-        centre, half = (row.y0 + row.y1) / 2, 0.75 * view.line_height
-        # A slightly wider crop often recovers a lost decimal point or digit.
-        return list(dict.fromkeys(
-            text for extra in (0, 22)
-            for text in ocr.read_number(
-                view.page.gray, (left - extra, centre - half, right + extra, centre + half))))
-
-    for view, row, unit_row in parsed:
-        original = [getattr(unit_row, k) for k in _AMOUNTS]
-        if check_amounts and not _adds_up(*original):
-            options = []
-            for name, value in zip(_AMOUNTS, original):
-                found = [normalize_amount(t) for t in reread(view, row, name)
-                         if is_money(t) or re.fullmatch(r"\d{1,3}\.00", t)]
-                options.append([value] + [v for v in dict.fromkeys(found) if v and v != value])
-            fits = [c for c in itertools.product(*options) if _adds_up(*c)]
-            if fits:
-                changes = lambda c: sum(a != b for a, b in zip(c, original))
-                best = [c for c in fits if changes(c) == min(map(changes, fits))]
-                if len(best) == 1:
-                    for name, value in zip(_AMOUNTS, best[0]):
-                        setattr(unit_row, name, value)
-        if unit_row.carpet_area is None:
-            _area_from_column(view, row, unit_row, spans.get((view.number, "carpet_area")))
-        if unit_row.carpet_area is None:
-            readings = [t for t in reread(view, row, "carpet_area")
-                        if re.fullmatch(r"\d{2,3}\.\d{2}", t)]
-            if readings:
-                unit_row.carpet_area = max(readings, key=readings.count)
-
-    # Serial and flat numbers run upwards down the table, so one that does
-    # not is re-read, and replaced only by a reading that fits.
-    lettered = any(u.unit_number and not u.unit_number.isdigit() for _, _, u in parsed)
-    for name in ("serial_no",) if lettered else ("serial_no", "unit_number"):
-        numbers = [int(v) if v and v.isdigit() else None
-                   for v in (getattr(u, name) for _, _, u in parsed)]
-        steps = [b - a for a, b in zip(numbers, numbers[1:]) if a is not None and b is not None]
-        consecutive = name == "serial_no" and steps and steps.count(1) >= 0.7 * len(steps)
-        for i, (view, row, unit_row) in enumerate(parsed):
-            before = numbers[i - 1] if i else None
-            after = numbers[i + 1] if i + 1 < len(numbers) else None
-            fits = lambda n: ((before is None or n > before) and (after is None or n < after)
-                              and not (consecutive and before is not None and n > before + 2))
-            if numbers[i] is not None and fits(numbers[i]):
-                continue
-            for text in reread(view, row, name):
-                if re.fullmatch(r"\d{1,4}", text) and fits(int(text)):
-                    setattr(unit_row, name, text)
-                    numbers[i] = int(text)
-                    break
 
 def _printed_total_row(views: list[_PageView], start: _Anchor,
                        end: Optional[_Anchor], count: int = 3) -> Optional[UnitRow]:
@@ -1405,203 +1072,6 @@ def _printed_total_row(views: list[_PageView], start: _Anchor,
                 total.consideration, total.received, total.balance = amounts[-3:]
             return total
     return None
-
-
-# ASCII-only digits: "\d" also matches Devanagari numerals, which appear
-# throughout the Marathi pages and are never flat numbers here.
-# The wing number tolerates the letter-for-digit confusions OCR makes on
-# these scans — "WING-0L", "wing-o1" and "WlNG-01" all appear in the real
-# documents for "WING-01". This matters beyond just reading the wing: the
-# wing cell is the anchor that locates the flat-number column
-# (`_unit_number_from`), so an unrecognized wing costs the flat number too.
-# The short form is "W1" (read as "Wi" often enough to allow for it).
-_WING_RE = re.compile(r"^(?:W[I1L]NG[\s\-]*[0-9OoIlLC]{1,3}|W[1-9Ii])$", re.IGNORECASE)
-# An optional leading letter is the wing, as in "A0401".
-_FLAT_RE = re.compile(r"^(?:[A-Z]-?[0-9]{1,4}|[A-Z]{2,4}-?[0-9]{3,6}|[0-9]{3,4})[A-Z]?$")
-
-
-def _serial_from(identity: list[Word], wing_word: Optional[Word],
-                 unit: Optional[str]) -> Optional[str]:
-    """The row's S.NO: a 1-3 digit token left of both the wing and flat cells."""
-    anchors = [w.x0 for w in identity
-               if re.sub(r"^([A-Z])O", r"\g<1>0", w.text.strip(" |[](){}.")) == unit]
-    if wing_word is not None:
-        anchors.append(wing_word.x0)
-    if not anchors:
-        return None
-    for word in identity:
-        text = word.text.strip(" |[](){}.~_-")
-        if word.x1 <= min(anchors) and re.fullmatch(r"[0-9]{1,3}", text):
-            return text
-    return None
-
-
-def _unit_number_from(identity: list[Word], wing_word: Optional[Word],
-                      area: Optional[str]) -> Optional[str]:
-    """The flat number among a row's identity words, located by column.
-
-    Taking simply the first match is wrong on this layout, whose columns
-    run S.NO | WING | FLAT NO | CARPET AREA: once the serial column is
-    read (which it now usually is, since partial-band recovery), a
-    3-4 digit serial from a row numbered 100+ sits to the *left* of the
-    flat number and would be picked in its place — flat "134" for what
-    is really serial 134. Serials below 100 never collided, which is why
-    this only surfaces on the longer tables.
-
-    So the flat number is taken as the first candidate to the right of
-    the wing cell. With no wing cell to anchor to, the last candidate is
-    used instead: a stray match that far right is likelier to be the
-    flat number than the serial, which is always leftmost.
-    """
-    # "BO802" is "B0802": a letter O can't be part of the number itself.
-    numbered = [(w, re.sub(r"^([A-Z])O", r"\g<1>0", w.text.strip())) for w in identity]
-    candidates = [
-        (w, text) for w, text in numbered
-        if _FLAT_RE.match(text) and text != area
-        # Several "digits" in a sliver of ink are a rule fragment, not a number.
-        and w.x1 - w.x0 >= 0.25 * len(text) * (w.y1 - w.y0)
-    ]
-    if not candidates:
-        return None
-    if wing_word is not None:
-        right_of_wing = [text for w, text in candidates if w.x0 >= wing_word.x1]
-        if right_of_wing:
-            return right_of_wing[0]
-        return None  # every candidate is left of the wing — all serials
-    return candidates[-1][1]
-
-
-def _with_grouping(word: Word) -> Word:
-    """Mend the punctuation of an amount without touching its digits."""
-    original = text = word.text.strip()
-    if re.fullmatch(r"[({\[]?\d[\d.,]*[)}\]]", text):
-        text = text.translate(str.maketrans("{[}]", "(())"))
-    if "." in text and re.fullmatch(r"\(?\d{1,3}(?:[.,]\d{2}){0,3}[.,]\d{3}\)?", text):
-        text = text.replace(".", ",")
-    if re.fullmatch(r"\(?\d{1,2}(?:,\d{2})*,\d{5}\)?", text):  # "57,35172"
-        text = re.sub(r"(\d{2})(\d{3}\)?)$", r"\1,\2", text)
-    if text == original:
-        return word
-    return Word(text, word.confidence, word.x0, word.y0, word.x1, word.y1)
-
-
-def _amount(word: Optional[Word]) -> Optional[str]:
-    """An amount in a unit table, where "(17,065)" means minus 17,065."""
-    value = normalize_amount(word.text) if word else None
-    if value and word.text.strip().startswith("(") and word.text.strip().endswith(")"):
-        return f"-{value}"
-    return value
-
-
-def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
-                   min_money: int = 2, unsold: bool = False) -> Optional[UnitRow]:
-    """One receivables row, with values placed by column rather than order.
-
-    Identity fields are read from whole words only. A previous version
-    regex-searched the row's concatenated text for a 3-4 digit number,
-    which happily matched digits *inside* a rupee amount — "6,159,047"
-    produced flat number 159. Fabricated identifiers are worse than
-    missing ones, so a unit number is only accepted when it stands as
-    its own token to the left of the money columns.
-    """
-    # "37.81,133" and "77.165": in an amount, a point before three digits is a comma.
-    row = Row(words=[_with_grouping(w) for w in row.words], y0=row.y0, y1=row.y1)
-    # "60,13" is a carpet area with its point read as a comma, not an amount.
-    if unsold and re.search(r"per\s+sq|per\s+sm\b|\bmeter\b|\bmetre\b", row.text, re.IGNORECASE):
-        return None  # "... premises Rs 79,010/- per sm." quotes the rate
-    money = [w for w in row.money_words()
-             if not re.fullmatch(r"\d{2,3},\d{2}|\d{1,2},\d{3}\.\d{2}", w.text.strip())
-             or (unsold and "," in w.text and len(w.text) > 8)]
-    if len(money) < min_money:
-        return None
-    if re.search(r"\bTOTAL\b", row.text, re.IGNORECASE):
-        return None  # printed totals are handled separately
-
-    if not unsold and len(money) >= 3:
-        head = [float(normalize_amount(w.text) or 0) for w in money[:3]]
-        if 0 < head[0] < 10000 and min(head[1:]) > 100000:
-            money = money[1:]
-    first_money_x = min((w.x0 for w in money), default=float("inf"))
-    # Two amounts and a dash ("1,810,800  1,810,800  -") are three columns:
-    # without the dash the figures would slide one heading to the right.
-    if len(money) == 2 and not unsold:
-        dashes = [w for w in row.words
-                  if w.x0 > first_money_x and re.fullmatch(r"-{1,3}", w.text.strip(" |.[]"))]
-        if dashes:
-            money = sorted(money + dashes[-1:], key=lambda w: w.x0)
-    identity = [w for w in sorted(row.words, key=lambda w: w.x0) if w.x1 <= first_money_x]
-
-    wing_word = next((w for w in identity if _WING_RE.match(w.text.strip(" |'‘’\".,"))), None)
-    wing = None
-    if wing_word:
-        # The number after "WING" is digits: "WING-C1" and "WING-0L" are "WING-01".
-        label = wing_word.text.strip(" |'‘’\".,").upper()
-        label = re.sub(r"^WI$", "W1", label)
-        wing = re.sub(r"(?<=NG)[\s\-]*[0-9OILC]+$",
-                      lambda m: m.group().translate(str.maketrans("OILC", "0110")), label)
-    # A carpet area's decimal point is sometimes read as a comma ("60,13").
-    areas = ((w.text, re.sub(r"^(\d{2,3}),(\d{2})$", r"\1.\2", w.text)) for w in identity)
-    area_word, area = next(
-        ((raw, value) for raw, value in areas
-         if is_numeric(value) and not is_money(value) and "." in value and len(value) <= 8),
-        (None, None))
-    unit = _unit_number_from(identity, wing_word, area_word)
-    serial = _serial_from(identity, wing_word, unit)
-
-    if unsold:
-        # Distinct field from `consideration`: this is a ready-reckoner
-        # (government-rate) estimate, never an agreement price — nothing
-        # has sold yet for these rows. See UnitRow's docstring.
-        granularity = "unit" if (wing or unit) else "aggregate"
-        return UnitRow(
-            granularity=granularity, serial_no=serial, wing=wing,
-            unit_number=unit if granularity == "unit" else None,
-            carpet_area=area, ready_reckoner_valuation=normalize_amount(money[-1].text),
-            page=view.number,
-            raw_cells=[w.text for w in sorted(row.words, key=lambda w: w.x0)],
-        )
-    elif len(money) >= 3:
-        # A row carrying all three amounts is unambiguous — read them in
-        # order. Column fitting adds nothing here and, on a sparse table
-        # where the section-wide ranges are fitted to few samples, can
-        # drop the first value entirely.
-        amounts = [_amount(w) for w in money]
-        consideration, received, balance = amounts[-3:]
-    elif (len(money) == 2 and len({_amount(w) for w in money}) == 1
-          and not any(re.fullmatch(r"-{1,3}", w.text.strip()) for w in row.words)
-          and len(bounds) < 3):
-        consideration, received, balance = _amount(money[0]), _amount(money[1]), None
-    elif len(bounds) >= 3:
-        # An incomplete row is where columns matter: they reveal *which*
-        # cell is missing, instead of letting the remaining values shift
-        # left into the wrong headings.
-        slots = assign_to_columns(row, bounds)
-        picked = [_amount(w) for w in slots]
-        consideration, received, balance = picked[-3:]
-    else:
-        # Fewer than three amounts and no column grid to say which is
-        # missing. The right-most two are received and balance in both
-        # templates; consideration is left unknown rather than filled
-        # with a duplicate of one of them.
-        amounts = [_amount(w) for w in money]
-        if len(amounts) >= 2:
-            consideration, received, balance = None, amounts[-2], amounts[-1]
-        else:
-            consideration, received, balance = amounts[0], None, None
-
-    granularity = "unit" if (wing or unit) else "aggregate"
-    # Money not tied to a flat ("Unidentified receipts") is still in the totals.
-    note = None
-    if granularity == "aggregate":
-        match = re.search(r"Unidentified[A-Za-z ]*", " ".join(w.text for w in identity))
-        note = match.group().strip() if match else None
-    return UnitRow(
-        granularity=granularity, serial_no=serial, wing=wing,
-        unit_number=unit if granularity == "unit" else None,
-        carpet_area=area, consideration=consideration, received=received,
-        balance=balance, page=view.number, remarks=note,
-        raw_cells=[w.text for w in sorted(row.words, key=lambda w: w.x0)],
-    )
 
 
 def _derive_sold_totals(analysis: Form3Analysis) -> None:
