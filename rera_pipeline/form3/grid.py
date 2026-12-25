@@ -45,6 +45,7 @@ _NUMERIC_NOISE = str.maketrans("", "", "'‘’“”`\"")
 
 def _denoise(text: str) -> str:
     text = text.translate(_NUMERIC_NOISE).strip()
+    text = re.sub(r"(?<=\d)(?:/~|\)-)$", "/-", text)  # a misread closing "/-"
     # "5,39,37.566.33": in a comma-grouped amount, a dot before exactly
     # three digits is a misread comma, not a decimal point.
     if "," in text:

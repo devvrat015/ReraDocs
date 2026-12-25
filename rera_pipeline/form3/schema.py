@@ -195,6 +195,8 @@ class Form3Analysis:
     estimated_unsold_proceeds: Value = field(default_factory=Value)
     estimated_total_receivables: Value = field(default_factory=Value)
     deposit_rule_percent: Value = field(default_factory=Value)
+    # The rupee amount to be deposited, where the form prints one.
+    deposit_amount: Value = field(default_factory=Value)
 
     # --- bank account (Table E) ---
     bank_deposits: Value = field(default_factory=Value)

@@ -142,6 +142,7 @@
         <th>Estimated unsold proceeds</th><td>{{ val(a.estimated_unsold_proceeds) }}</td></tr>
     <tr><th>Estimated total receivables</th><td>{{ val(a.estimated_total_receivables) }}</td>
         <th>Deposit rule</th><td>{{ a.deposit_rule_percent.raw_text or '&mdash;'|safe }}</td></tr>
+    {% if a.get('deposit_amount', {}).get('amount') %}<tr><th>Amount to deposit</th><td>{{ val(a.deposit_amount) }}</td><th></th><td></td></tr>{% endif %}
     <tr><th>Bank deposits</th><td>{{ val(a.bank_deposits) }}</td>
         <th>Bank withdrawals</th><td>{{ val(a.bank_withdrawals) }}</td></tr>
     <tr><th>Closing balance</th><td>{{ val(a.bank_closing_balance) }}</td><th></th><td></td></tr>

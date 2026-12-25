@@ -138,7 +138,7 @@ DEVELOPMENT_COST_LINES = [
           "cost incuured for construction", "cost incurred for construction")),
     ("construction_books", "Construction cost as per books, verified by CA",
      # Not the footnote's "estimated/actual cost of construction".
-     re.compile(r"(?<!/)Actual\s+Cost\s+of\s+construction|as\s+per\s+the\s+books\s+of\s+accounts\s+as\s+verified"
+     re.compile(r"(?<!/)Actual\s+Cost\s+of\s+construction(?!\s+of\s+rehab)|as\s+per\s+the\s+books\s+of\s+accounts\s+as\s+verified"
                 r"|Actual\s+cost\s+incurred\s+as\s+per\s+the\s+books",
                 re.IGNORECASE)),
     ("construction_permitted", "Permitted construction cost (lower of certified and books)",
@@ -147,16 +147,18 @@ DEVELOPMENT_COST_LINES = [
     ("additional_items", "Additional items not in estimated cost",
      _any("additional items not included")),
     ("onsite_development", "On-site development expenditure (excl. construction)",
-     _any("On-site expenditure", "Expenditure for development for entire project",
-          "Estimated Expenditure for development",
-          "Expenditure for development of entire project")),
+     # "On-site" comes back as "Onssite" often enough to allow for it.
+     re.compile(r"On[\s\-]?s{1,2}ite\s+expenditure|Expenditure\s+for\s+development\s+(?:for|of)\s+entire\s+project"
+                r"|Estimated\s+Expenditure\s+for\s+development|maintenance\s+costs,?\s+consumables",
+                re.IGNORECASE)),
     ("taxes_cess", "Taxes, cess, fees, charges, premiums payable to authorities",
      _any("Payment of Taxes", "Estimated taxes", "Estimated of Taxes", "Expenditure towards taxes",
           "towards taxes ,cess", "taxes ,cess")),
     ("finance_interest", "Interest / principal payable to banks, NBFCs, lenders",
      _any("Interest payable to financial institutions",
           "Principal sum and interest payable",
-          "Interest to Financial institutions", "Interst payable to financial institutions")),
+          "Interest to Financial institutions", "Interst payable to financial institutions",
+          "money lenders on construction funding")),
 ]
 
 SUBTOTAL_LAND = _any("Sub-Total of LAND COST", "Sub- Total of Land Cost",
@@ -246,7 +248,7 @@ SECTION_ANCHORS = [
     ("reconciliation", "Balance cost vs receivables (Table D)",
      _any("Table D", "Comparison between Balance Cost",
           "ADDITIONAL INFORMATION FOR ONGOING PROJECT",
-                       "(ADDITIONAL INFORMATION")),
+          "(ADDITIONAL INFORMATION", "Estimated Balance Cost to Complete")),
     ("bank_account", "Designated bank account details (Table E)",
      _any("Table E", "Designated Bank Account")),
     ("means_of_finance", "Means of finance (Table F)",
@@ -268,7 +270,8 @@ TABLE_C_HEADING = re.compile(
 READY_RECKONER_SECTION = re.compile(
     r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+(?:Inventory|Units?)\W*$", re.IGNORECASE)
 TABLE_D_HEADING = _any("Table D", "Comparison between Balance Cost",
-                       "ADDITIONAL INFORMATION FOR ONGOING PROJECT")
+                       "ADDITIONAL INFORMATION FOR ONGOING PROJECT",
+                       "Estimated Balance Cost to Complete")
 
 # Lines that merely name the certificate rather than the firm — these
 # must not be mistaken for the CA firm's name.

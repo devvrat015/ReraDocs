@@ -1,6 +1,7 @@
 """Form 3 analyser: turn OCR'd pages into the standard Form 3 record."""
 from __future__ import annotations
 
+import difflib
 import itertools
 import re
 from dataclasses import dataclass
@@ -316,8 +317,11 @@ def _extract_header(analysis: Form3Analysis, views: list[_PageView]) -> None:
                 tail = row.text[match.end():].strip(" :-\t")
                 if not tail:
                     continue
+                if key in ("promoter", "registered_office", "project_address"):
+                    tail = _header_value(view, row, pattern, tail,
+                                         wraps=key != "promoter")
                 setattr(analysis, key, Value(
-                    amount=None, raw_text=tail[:160], page=view.number,
+                    amount=None, raw_text=tail[:260], page=view.number,
                     confidence=view.confidence, status="found",
                 ))
                 assigned = True
@@ -356,6 +360,16 @@ def _extract_header(analysis: Form3Analysis, views: list[_PageView]) -> None:
     if analysis.project_name.raw_text:
         analysis.project_name.raw_text = re.sub(r"^the\s+(?=[A-Z]{2})", "", analysis.project_name.raw_text)
 
+    # Some filings write the project's name where the RERA number should go.
+    if analysis.project_name.status != "found":
+        for view in views[:3]:
+            match = re.search(r"RERA\s+Registration\s+Number\s*:\s*(?!Applied)([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){0,4})",
+                              view.page.text)
+            if match:
+                analysis.project_name = Value(raw_text=match.group(1), page=view.number,
+                                              confidence=view.confidence, status="found")
+                break
+
     first = views[0]
     match = re.search(r"Office\s+Address\s*[:\-]\s*(.{10,200})", first.page.text, re.IGNORECASE)
     if match:
@@ -369,6 +383,37 @@ def _extract_header(analysis: Form3Analysis, views: list[_PageView]) -> None:
             analysis.project_name = Value(
                 raw_text=match.group(1).strip(" ,.|_"), page=first.number,
                 confidence=first.confidence, status="found")
+
+
+def _header_value(view: _PageView, row: Row, pattern: re.Pattern, tail: str,
+                  wraps: bool) -> str:
+    """A header value read with the English model, with its continuation lines.
+
+    With Marathi loaded, capitals come back mangled ("DEVEIL.OPERS"). A
+    continuation line is one indented to where the value started.
+    """
+    words = sorted(row.words, key=lambda w: w.x0)
+    used = _label_end_x(row, pattern)
+    start = next((w.x0 for w in words if w.x0 >= used and re.search(r"\w", w.text)), used)
+    rows = [row]
+    if wraps:
+        for following in view.rows[view.rows.index(row) + 1:][:3]:
+            first = min(w.x0 for w in following.words)
+            if (first < start - 3 * view.line_height
+                    or following.y0 - rows[-1].y1 > 1.5 * view.line_height
+                    or any(p.search(following.text) for p in L.HEADER_FIELDS.values())
+                    or re.search(r"RERA|Real\s+Estate", following.text)):
+                break
+            rows.append(following)
+    text = " ".join([tail] + [r.text for r in rows[1:]])
+    gray = view.page.gray
+    if gray is not None:
+        again = ocr.read_text(gray, (0, row.y0 - 8, gray.shape[1], rows[-1].y1 + 8))
+        match = pattern.search(again)
+        if match:
+            text = again[match.end():]
+    tokens = [t for t in text.split() if not re.fullmatch(r"[a-z:;'‘’|]", t)]
+    return " ".join(tokens).strip(" :-.,‘’'|")
 
 
 def _flatten(text: str) -> str:
@@ -473,7 +518,18 @@ def _extract_cost_tables(analysis: Form3Analysis, views: list[_PageView]) -> Non
                                        reach_factor=_TOTALS_REACH) or Value()
         total.incurred = _first_money(views, L.TOTAL_INCURRED,
                                       reach_factor=_TOTALS_REACH) or Value()
+        if not total.incurred.found:
+            # "Total Estimated Cost / Cost Incurred": one row, both columns.
+            for view in views:
+                for _, row in view.find_rows(L.TOTAL_ESTIMATED, skip_claimed=False):
+                    amounts = row.money_words()
+                    if len(amounts) == 2 and not total.incurred.found:
+                        total.estimated, total.incurred = (
+                            Value(amount=normalize_amount(w.text), raw_text=w.text,
+                                  page=view.number, confidence=w.confidence, status="found")
+                            for w in amounts)
     analysis.total_cost = total
+    _reread_cost_lines(analysis, views)
     _flag_duplicate_amounts(analysis)
 
 
@@ -508,7 +564,7 @@ def _fill_cost_line(line: CostLine, views: list[_PageView], pattern: re.Pattern,
     # them left-to-right files a lone incurred figure as the estimate.
     for view in views:
         columns = _cost_columns(view)
-        for _, row in view.find_rows(pattern, skip_claimed=False):
+        for _, row in _label_rows(view, pattern, columns):
             placed = _values_by_column(view, row, pattern, columns) if columns else None
             if placed:
                 line.estimated, line.incurred = placed
@@ -524,6 +580,73 @@ def _fill_cost_line(line: CostLine, views: list[_PageView], pattern: re.Pattern,
             return
 
 
+def _reread_cost_lines(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """Where a column of cost lines misses its sub-total, re-read the figures.
+
+    One new reading is accepted only if it alone makes the column add up,
+    so nothing is calculated into a line.
+    """
+    groups = ((L.LAND_COST_LINES, analysis.subtotal_land),
+              (L.DEVELOPMENT_COST_LINES, analysis.subtotal_development))
+    by_number = {view.number: view for view in views}
+    for definitions, subtotal in groups:
+        keys = {key for key, _, _ in definitions}
+        lines = {line.key: line for line in analysis.cost_lines if line.key in keys}
+        for basis in ("estimated", "incurred"):
+            target = getattr(subtotal, basis).amount
+            values = {key: getattr(line, basis) for key, line in lines.items()
+                      if getattr(line, basis).amount}
+            # Construction counts once: the certified figure or the books'.
+            construction = [k for k in values if k.startswith("construction_")]
+            others = [k for k in values if k not in construction]
+            if target is None or not others:
+                continue
+
+            def adds_up(amounts: dict[str, float]) -> bool:
+                rest = sum(amounts[k] for k in others)
+                return any(abs(rest + amounts.get(c, 0) - float(target)) <= 2
+                           for c in (construction or [None]))
+
+            amounts = {k: float(v.amount) for k, v in values.items()}
+            if adds_up(amounts):
+                continue
+            fixes = []
+            for key, value in values.items():
+                view = by_number.get(value.page)
+                word = view and next((w for w in view.page.words if w.text.strip() == value.raw_text), None)
+                if word is None or view.page.gray is None:
+                    continue
+                # The wide crop catches a figure the page read split in two.
+                crops = ((word.x0 - 8, word.x1 + 8),
+                         (word.x0 - view.line_height, word.x1 + 4 * view.line_height))
+                for text in dict.fromkeys(
+                        t for left, right in crops
+                        for t in ocr.read_number(view.page.gray, (left, word.y0 - 6, right, word.y1 + 6))):
+                    amount = normalize_amount(text) if is_money(text) else None
+                    if amount and amount != value.amount and adds_up({**amounts, key: float(amount)}):
+                        fixes.append((key, amount, text))
+            if len({(key, amount) for key, amount, _ in fixes}) == 1:
+                key, amount, text = fixes[0]
+                values[key].amount, values[key].raw_text = amount, text
+
+
+def _label_rows(view: _PageView, pattern: re.Pattern,
+                columns: Optional[tuple[float, float]]):
+    """Rows carrying a label, including one wrapped onto the following line."""
+    yield from view.find_rows(pattern, skip_claimed=False)
+    edge = columns[0] - abs(columns[1] - columns[0]) / 2 if columns else float("inf")
+
+    def label(row: Row) -> str:
+        return " ".join(w.text for w in sorted(row.words, key=lambda w: w.x0)
+                        if w.x1 < edge and not is_money(w.text) and not _nil_word(w))
+
+    for index, (row, following) in enumerate(zip(view.rows, view.rows[1:])):
+        if pattern.search(row.text) or pattern.search(following.text):
+            continue
+        if pattern.search(f"{label(row)} {label(following)}"):
+            yield index, row
+
+
 def _other_item_labels(pattern: re.Pattern) -> list[re.Pattern]:
     """The labels of every cost item except the one `pattern` names."""
     items = [p for _, _, p in L.LAND_COST_LINES + L.DEVELOPMENT_COST_LINES]
@@ -534,11 +657,15 @@ def _cost_columns(view: _PageView) -> Optional[tuple[float, float]]:
     """x-centres of the Estimated and Incurred columns, from a sub-total row."""
     for pattern in (L.SUBTOTAL_LAND, L.SUBTOTAL_DEVELOPMENT):
         for _, row in view.find_rows(pattern, skip_claimed=False):
-            band = view.band_for(row)
-            amounts = sorted((w for w in (band or row).words if is_money(w.text)),
-                             key=lambda w: w.cx)
-            if len(amounts) == 2:
-                return amounts[0].cx, amounts[1].cx
+            # The row itself, or failing that its ruled cell (the figures
+            # are often printed a little above the label).
+            for source in (row, view.band_for(row)):
+                if source is None:
+                    continue
+                amounts = sorted((w for w in source.words if is_money(w.text)),
+                                 key=lambda w: w.cx)
+                if len(amounts) == 2:
+                    return amounts[0].cx, amounts[1].cx
     return None
 
 
@@ -550,22 +677,54 @@ def _values_by_column(view: _PageView, row: Row, label_pattern: re.Pattern,
     is unambiguously an amount, so it is accepted here.
     """
     band = view.band_for(row)
-    if band is None:
-        return None
     half = abs(columns[1] - columns[0]) / 2
     label_x = _label_end_x(row, label_pattern)
+    # A row stretched over several lines is anchored by its first one.
+    centre_y = min((row.y0 + row.y1) / 2, row.y0 + 0.6 * view.line_height)
+
+    def in_columns(word: Word) -> bool:
+        return (word.x1 > label_x and any(abs(word.cx - c) < half for c in columns)
+                and (is_money(word.text) or is_numeric(word.text) or _nil_word(word)))
+
+    # The figures printed beside the label (or a wrapped line below it) come
+    # first; a tall ruled cell may hold several items' figures.
+    # An item's figures can sit anywhere down to where the next item starts.
+    others = _other_item_labels(label_pattern)
+    following = next((r.y0 for r in view.rows
+                      if r.y0 > row.y1 and any(p.search(r.text) for p in others)
+                      and not label_pattern.search(r.text)), None)
+    reach = 2.2 * view.line_height
+    if following is not None:
+        reach = max(reach, min(following - centre_y, 6 * view.line_height) - 0.3 * view.line_height)
+    near = [w for w in view.page.words if in_columns(w)
+            and -0.8 * view.line_height <= w.cy - centre_y <= reach]
+    if near:
+        first = min(w.cy for w in near)
+        pool = [w for w in near if w.cy <= first + 0.6 * view.line_height]
+    elif band is not None and band.y1 - band.y0 <= 30 * view.line_height:
+        # A ruled cell of ordinary size; one spanning the page says nothing.
+        pool = [w for w in band.words
+                if in_columns(w) and w.cy >= centre_y - 1.2 * view.line_height]
+    else:
+        pool = []
+
     found: list[Value] = []
     for centre in columns:
-        cell = [w for w in band.words
-                if abs(w.cx - centre) < half and w.x1 > label_x
-                and (is_money(w.text) or is_numeric(w.text))]
+        cell = [w for w in pool if abs(w.cx - centre) < half]
+        figures = [w for w in cell if not _nil_word(w)]
         if not cell:
             found.append(Value())
             continue
-        word = max(cell, key=lambda w: len(w.text))
-        found.append(Value(amount=normalize_amount(word.text), raw_text=word.text.strip(),
-                           page=view.number, confidence=word.confidence, status="found"))
+        word = max(figures or cell, key=lambda w: len(w.text))
+        found.append(Value(
+            amount=normalize_amount(word.text) if figures else None,
+            raw_text=word.text.strip(), page=view.number,
+            confidence=word.confidence, status="found"))
     return (found[0], found[1]) if any(v.status == "found" for v in found) else None
+
+
+def _nil_word(word: Word) -> bool:
+    return bool(re.fullmatch(r"NIL|N\.?A\.?", word.text.strip(" |"), re.IGNORECASE))
 
 
 def _label_end_x(row: Row, label_pattern: re.Pattern) -> float:
@@ -897,6 +1056,8 @@ def _rows_between(views: list[_PageView], start: _Anchor, end: Optional[_Anchor]
     if unsold:
         parsed = _with_unreadable_valuations(in_section, parsed)
     _tidy_prefixed_flats(parsed)
+    _tidy_dashed_flats(parsed)
+    _name_building_lines(parsed)
     _assign_letter_wings(parsed)
     _reread_doubtful_cells(parsed, check_amounts=not unsold)
     return [unit_row for _, _, unit_row in parsed]
@@ -1071,6 +1232,53 @@ def _split_off_subtotals(rows: list[UnitRow]) -> tuple[list[UnitRow], list[dict]
     return units, subtotals
 
 
+def _name_building_lines(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
+    """Where no line has a flat number, each line is a building: keep its name."""
+    if any(unit_row.unit_number for _, _, unit_row in parsed):
+        return
+    for view, row, unit_row in parsed:
+        area = next((w for w in row.words if w.text.strip(" |") == unit_row.carpet_area), None)
+        if area is None:
+            continue
+        band = view.band_for(row) or row
+        lines = [sorted(r.words, key=lambda w: w.x0) for r in view.rows
+                 if band.y0 <= (r.y0 + r.y1) / 2 < band.y1 and (r.y0 + r.y1) / 2 <= area.cy + view.line_height]
+        words = [w.text for line in (lines or [row.words]) for w in line
+                 if w.x1 <= area.x0 and re.search(r"[A-Za-z0-9]", w.text)
+                 and w.text not in ("I", "l")]  # a table rule read as a letter
+        if words and re.fullmatch(r"\d{1,2}", words[0].strip(" |.")):
+            unit_row.serial_no = words.pop(0).strip(" |.")
+        name = " ".join(words).strip(" |[]")
+        if re.search(r"[A-Za-z]{4}", name):
+            unit_row.remarks = name
+
+
+def _tidy_dashed_flats(parsed: list[tuple[_PageView, Row, UnitRow]]) -> None:
+    """Where flats are numbered "A-2", re-read any row that lost that shape."""
+    shaped = [(view, row, unit_row) for view, row, unit_row in parsed
+              if re.fullmatch(r"[A-Z]-\d{1,3}", unit_row.unit_number or "")]
+    if len(shaped) < 0.6 * len(parsed):
+        return
+    spans: dict[int, list[tuple[int, int]]] = {}
+    for view, row, unit_row in shaped:
+        word = next((w for w in row.words if w.text.strip(" |[](){}.") == unit_row.unit_number), None)
+        if word:
+            spans.setdefault(view.number, []).append((word.x0, word.x1))
+    for view, row, unit_row in parsed:
+        xs = spans.get(view.number)
+        if re.fullmatch(r"[A-Z]-\d{1,3}", unit_row.unit_number or "") or not xs or view.page.gray is None:
+            continue
+        centre, half = (row.y0 + row.y1) / 2, 0.75 * view.line_height
+        for pad in (10, 20):
+            found = re.search(r"(?<![A-Za-z])([A-Za-z])-(\d{1,3})(?!\d)", ocr.read_text(view.page.gray, (
+                min(x0 for x0, _ in xs) - pad, centre - half,
+                max(x1 for _, x1 in xs) + pad, centre + half)))
+            if found:
+                unit_row.unit_number = f"{found.group(1).upper()}-{found.group(2)}"
+                unit_row.granularity = "unit"
+                break
+
+
 _AMOUNTS = ("consideration", "received", "balance")
 
 
@@ -1146,10 +1354,13 @@ def _reread_doubtful_cells(parsed: list[tuple[_PageView, Row, UnitRow]],
     for name in ("serial_no",) if lettered else ("serial_no", "unit_number"):
         numbers = [int(v) if v and v.isdigit() else None
                    for v in (getattr(u, name) for _, _, u in parsed)]
+        steps = [b - a for a, b in zip(numbers, numbers[1:]) if a is not None and b is not None]
+        consecutive = name == "serial_no" and steps and steps.count(1) >= 0.7 * len(steps)
         for i, (view, row, unit_row) in enumerate(parsed):
             before = numbers[i - 1] if i else None
             after = numbers[i + 1] if i + 1 < len(numbers) else None
-            fits = lambda n: (before is None or n > before) and (after is None or n < after)
+            fits = lambda n: ((before is None or n > before) and (after is None or n < after)
+                              and not (consecutive and before is not None and n > before + 2))
             if numbers[i] is not None and fits(numbers[i]):
                 continue
             for text in reread(view, row, name):
@@ -1296,6 +1507,8 @@ def _unit_row_from(view: _PageView, row: Row, bounds: list[tuple[float, float]],
     # "37.81,133" and "77.165": in an amount, a point before three digits is a comma.
     row = Row(words=[_with_grouping(w) for w in row.words], y0=row.y0, y1=row.y1)
     # "60,13" is a carpet area with its point read as a comma, not an amount.
+    if unsold and re.search(r"per\s+sq|per\s+sm\b|\bmeter\b|\bmetre\b", row.text, re.IGNORECASE):
+        return None  # "... premises Rs 79,010/- per sm." quotes the rate
     money = [w for w in row.money_words()
              if not re.fullmatch(r"\d{2,3},\d{2}|\d{1,2},\d{3}\.\d{2}", w.text.strip())
              or (unsold and "," in w.text and len(w.text) > 8)]
@@ -1413,7 +1626,7 @@ def _derive_sold_totals(analysis: Form3Analysis) -> None:
 
 def _ready_reckoner_rate(view: _PageView) -> Optional[Value]:
     for _, row in view.find_rows(L.READY_RECKONER_RE, skip_claimed=False):
-        for word in sorted(view.context_words(row), key=lambda w: w.x0):
+        for word in sorted(view.context_words(row, reach_factor=2.2), key=lambda w: (w.cy, w.x0)):
             if is_money(word.text):
                 return Value(amount=normalize_amount(word.text), raw_text=word.text,
                              page=view.number, confidence=word.confidence, status="found")
@@ -1432,6 +1645,15 @@ def _extract_reconciliation(analysis: Form3Analysis, views: list[_PageView]) -> 
             _assign_area(analysis, views, pattern, scope)
             continue
         _assign_first(analysis, key, views, pattern, scope=scope)
+
+    for view in scope:
+        for _, row in view.find_rows(re.compile(r"Amount\s+to\s+be\s+deposited|lesser\s+than\s+1|greater\s+than\s+1",
+                                                re.IGNORECASE), skip_claimed=False):
+            amounts = row.money_words()
+            if amounts and analysis.deposit_amount.status != "found":
+                analysis.deposit_amount = Value(
+                    amount=normalize_amount(amounts[-1].text), raw_text=amounts[-1].text,
+                    page=view.number, confidence=amounts[-1].confidence, status="found")
 
     # "NA" in the amount column outranks the 70%/100% quoted in the question.
     for view in scope:
@@ -1670,12 +1892,19 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
         if analysis.certificate_place.status != "found":
             match = L.PLACE_RE.search(text)
             if match:
-                analysis.certificate_place = Value(raw_text=match.group(1), page=view.number,
-                                                   confidence=view.confidence, status="found")
+                word = next((w for w in view.page.words if match.group(1) in w.text), None)
+                unsure = word is not None and word.confidence < 75
+                analysis.certificate_place = Value(
+                    raw_text=match.group(1), page=view.number,
+                    confidence=word.confidence if unsure else view.confidence,
+                    status="ambiguous" if unsure else "found")
         if analysis.ca_firm.status != "found":
             firm = _ca_firm_from(view)
             if firm:
                 analysis.ca_firm = firm
+
+    _settle_frn(analysis, views)
+    _footer_address(analysis, views)
 
     # "<Name> & Associates" printed just above "Chartered Accountants" is a
     # cleaner reading of the firm than a stylised letterhead.
@@ -1687,6 +1916,29 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
             analysis.ca_firm = Value(raw_text=match.group(1), page=view.number,
                                      confidence=view.confidence, status="found")
             break
+
+    # A signature often crosses the name on one page but not another, so the
+    # line above "Membership Number" is re-read on each and the fullest kept.
+    if analysis.ca_name.status != "found":
+        names = []
+        for view in views:
+            for _, row in view.find_rows(re.compile(r"Membership\s+Number", re.IGNORECASE),
+                                         skip_claimed=False):
+                if view.page.gray is None:
+                    continue
+                left = min(w.x0 for w in row.words) - 20
+                right = max(w.x1 for w in row.words)
+                for above, gap in ((2.2, 2), (1.8, 4)):
+                    text = ocr.read_text(view.page.gray, (
+                        left, row.y0 - above * view.line_height, right, row.y0 - gap))
+                    match = re.search(r"\bCA[ \t.]+[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]*\.?){1,3}", text)
+                    if match:
+                        names.append((view, match.group(0)))
+        if names:
+            spelled = [n for _, n in names]
+            view, name = max(names, key=lambda n: (spelled.count(n[1]), len(n[1])))
+            analysis.ca_name = Value(raw_text=name, page=view.number,
+                                     confidence=view.confidence, status="found")
 
     # A signatory without "CA": the name a line or two above "Partner".
     if analysis.ca_name.status != "found":
@@ -1725,6 +1977,22 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
                     confidence=view.confidence, status="found")
                 break
 
+    # The firm named under the membership number is printed in plain black
+    # type, unlike a coloured letterhead.
+    for view in views:
+        match = re.search(
+            r"Membership[^\n]*\n\W*([A-Z][A-Za-z.,]*(?:[ \t]+[A-Za-z.,]+){0,4}?[ \t]+(?:and|&)[ \t]+Associates(?:[ \t]+LLP)?)",
+            view.page.text)
+        if match:
+            analysis.ca_firm = Value(raw_text=match.group(1), page=view.number,
+                                     confidence=view.confidence, status="found")
+            break
+
+    if analysis.ca_office_address.status != "found":
+        address = _repeated_letterhead(views)
+        if address:
+            analysis.ca_office_address = address
+
     # An unlabelled letterhead address: street line, city and PIN, then e-mail.
     if analysis.ca_office_address.status != "found":
         for view in views:
@@ -1753,12 +2021,92 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
                                               confidence=view.confidence, status="found")
             break
 
+    places = {m.group(1).lower() for view in views for m in L.PLACE_RE.finditer(view.page.text)}
+    if len(places) > 1 and analysis.certificate_place.status == "found":
+        analysis.certificate_place.status = "ambiguous"
+        analysis.warnings.append(
+            "The signing place reads differently on different pages (probably handwritten); "
+            "check it on the page.")
+
     if analysis.ca_udin.status != "found":
         analysis.warnings.append(
             "No UDIN found. Not every Form 3 prints one, so this is not necessarily "
             "an error — but without it the certificate's authenticity cannot be "
             "checked against the ICAI register."
         )
+
+
+def _settle_frn(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """Where pages disagree on the firm number, re-read each and take the majority."""
+    found = [(view, m.group(1)) for view in views for m in L.FRN_RE.finditer(view.page.text)]
+    if len({value for _, value in found}) < 2:
+        return
+    votes = [value for _, value in found]
+    for view, value in found:
+        word = next((w for w in view.page.words if value in w.text), None)
+        if word is None or view.page.gray is None:
+            continue
+        again = L.FRN_RE.search(ocr.read_text(
+            view.page.gray, (word.x0 - 6, word.y0 - 8, word.x1 + 6, word.y1 + 8)))
+        if again:
+            votes += [again.group(1)] * 2
+    best = max(votes, key=votes.count)
+    analysis.ca_frn = Value(
+        raw_text=best, page=next(v.number for v, _ in found), status="found",
+        confidence=analysis.ca_frn.confidence)
+
+
+def _footer_address(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """"Head Office : ... || Branch : ..." printed side by side at the page foot."""
+    if analysis.ca_office_address.status == "found":
+        return
+    for view in views:
+        for index, row in view.find_rows(re.compile(r"Head\s+Office\s*:"), skip_claimed=False):
+            branch = next((w for w in row.words if w.text.startswith("Branch")), None)
+            split = branch.x0 - 10 if branch else float("inf")
+            lines = view.rows[index:index + 2]
+            columns = []
+            for left, right in ((0, split), (split, float("inf"))):
+                words = [w for line in lines for w in sorted(line.words, key=lambda w: w.x0)
+                         if left <= w.x0 < right]
+                if not words or view.page.gray is None:
+                    continue
+                text = ocr.read_text(view.page.gray, (
+                    min(w.x0 for w in words) - 6, min(w.y0 for w in words) - 6,
+                    max(w.x1 for w in words) + 6, max(w.y1 for w in words) + 6))
+                text = re.sub(r"(\d)\s*™", r"\1nd", text)  # a raised "nd"
+                columns.append(" ".join(text.split()).strip(" |"))
+            if columns:
+                analysis.ca_office_address = Value(
+                    raw_text="; ".join(columns), page=view.number,
+                    confidence=view.confidence, status="found")
+                return
+
+
+def _repeated_letterhead(views: list[_PageView]) -> Optional[Value]:
+    """An "Office No. ..., City - PIN" line repeated at the top of each page.
+
+    Some pages crop or garble it, so the reading closest to all the others
+    is the one kept.
+    """
+    readings = []
+    for view in views:
+        height = view.page.gray.shape[0] if view.page.gray is not None else 0
+        for row in view.rows:
+            if (row.y1 < 0.2 * height and re.search(r"Office\s+No", row.text)
+                    and re.search(r"\d{6}", row.text) and "Branch" not in row.text):
+                text = row.text
+                if not text.isascii():
+                    text = ocr.read_text(view.page.gray, (
+                        0, row.y0 - 6, view.page.gray.shape[1], row.y1 + 6))
+                if "Office" in text:
+                    readings.append((view, " ".join(text.split()).strip(" .,|")))
+    if not readings:
+        return None
+    similarity = lambda text: sum(
+        difflib.SequenceMatcher(None, text, other).ratio() for _, other in readings)
+    view, text = max(readings, key=lambda r: (similarity(r[1]), len(r[1])))
+    return Value(raw_text=text, page=view.number, confidence=view.confidence, status="found")
 
 
 def _letterhead_address(view: _PageView) -> Optional[Value]:
