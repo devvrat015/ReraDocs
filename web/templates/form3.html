@@ -96,13 +96,13 @@
   {% if a.sold_rows %}
   <table>
     <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Consideration</th><th>Received</th><th>Balance</th><th>Page</th></tr>
-    {% for r in a.sold_rows[:40] %}
+    {% for r in a.sold_rows[:400] %}
     <tr><td>{{ r.get('serial_no') or '&mdash;'|safe }}</td><td>{{ r.wing or '&mdash;'|safe }}</td><td>{{ r.unit_number or '&mdash;'|safe }}</td>
         <td>{{ r.carpet_area or '&mdash;'|safe }}</td><td>{{ money(r.consideration) }}</td>
         <td>{{ money(r.received) }}</td><td>{{ money(r.balance) }}</td><td>{{ r.page }}</td></tr>
     {% endfor %}
   </table>
-  {% if a.sold_rows|length > 40 %}<p class="muted">Showing the first 40 of {{ a.sold_rows|length }}.</p>{% endif %}
+  {% if a.sold_rows|length > 400 %}<p class="muted">Showing the first 400 of {{ a.sold_rows|length }}.</p>{% endif %}
   {% endif %}
 </div>
 

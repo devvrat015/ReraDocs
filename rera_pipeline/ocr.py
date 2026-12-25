@@ -25,6 +25,7 @@ from . import config
 
 _API: Optional["tesserocr.PyTessBaseAPI"] = None
 _CELL_API: Optional["tesserocr.PyTessBaseAPI"] = None
+_NUMBER_API: Optional["tesserocr.PyTessBaseAPI"] = None
 
 
 class OcrNotAvailable(RuntimeError):
@@ -71,7 +72,15 @@ def _page_arrays(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
     _, binarized = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     angle = _estimate_skew(binarized)
-    if 0.1 < abs(angle) <= 5.0:
+    if abs(angle) > 5.0:
+        angle = 0.0
+    # The estimate above comes from the outline of all the ink, which a stray
+    # mark can swing by degrees on a straight page. Where the text lines
+    # clearly disagree with it, believe the text lines.
+    measured = _text_line_skew(binarized)
+    if abs(angle - measured) > 0.5:
+        angle = measured
+    if abs(angle) > 0.1:
         h, w = binarized.shape
         matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
         gray, binarized = (
@@ -122,6 +131,33 @@ def _get_cell_api() -> "tesserocr.PyTessBaseAPI":
     return _CELL_API
 
 
+def read_number(binary: np.ndarray, box: tuple[int, int, int, int]) -> list[str]:
+    """Re-read one numeric cell at a few sizes; the distinct readings.
+
+    For a caller that can tell a right answer from a wrong one (a row that
+    has to add up): a digit misread at one size is often right at another.
+    """
+    global _NUMBER_API
+    if _NUMBER_API is None:
+        _NUMBER_API = tesserocr.PyTessBaseAPI(
+            path=_tessdata_dir(), lang="eng", psm=tesserocr.PSM.SINGLE_LINE)
+        _NUMBER_API.SetVariable("tessedit_char_whitelist", "0123456789,.-")
+    x0, y0, x1, y1 = (max(0, int(v)) for v in box)
+    crop = binary[y0:y1, x0:x1].copy()
+    if crop.size == 0 or (crop < 128).sum() < 10:
+        return []
+    crop[_rule_mask(crop) > 0] = 255
+    readings: list[str] = []
+    for scale in (0.7, 1.0, 1.4, 2.0):
+        sized = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        sized = cv2.copyMakeBorder(sized, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+        _NUMBER_API.SetImage(Image.fromarray(sized))
+        text = (_NUMBER_API.GetUTF8Text() or "").strip().strip(".,")
+        if text and text not in readings:
+            readings.append(text)
+    return readings
+
+
 def _read_cells(clean: np.ndarray, cells: list[tuple[int, int, int, int]]) -> list["Word"]:
     """Recognize each table cell on its own, in page coordinates."""
     words: list[Word] = []
@@ -167,6 +203,21 @@ def _text_from_words(words: list["Word"]) -> str:
         else:
             lines.append([word])
     return "\n".join(" ".join(w.text for w in sorted(line, key=lambda w: w.x0)) for line in lines)
+
+
+def _text_line_skew(binary_arr: np.ndarray) -> float:
+    """Rotation (degrees, within +/-5) that makes rows of text and rules sharpest."""
+    ink = cv2.resize(cv2.bitwise_not(binary_arr), None, fx=0.4, fy=0.4,
+                     interpolation=cv2.INTER_AREA)
+    h, w = ink.shape
+
+    def sharpness(angle: float) -> float:
+        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+        profile = cv2.warpAffine(ink, matrix, (w, h), flags=cv2.INTER_NEAREST).sum(
+            axis=1, dtype=np.float64)
+        return float((np.diff(profile) ** 2).sum())
+
+    return max((round(float(a), 1) for a in np.arange(-5.0, 5.05, 0.1)), key=sharpness)
 
 
 def _estimate_skew(binary_arr: np.ndarray) -> float:
