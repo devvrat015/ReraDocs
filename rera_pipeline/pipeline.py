@@ -57,11 +57,12 @@ def process_page(doc, page_number: int) -> PageOutcome:
         )
 
     if probe.is_native_usable:
-        text = probe.native_text
+        words = pdf_probe.native_words(doc, page_number)
+        text = ocr.text_from_words(words)
         return PageOutcome(
             page_number=page_number, method="native", text=text, mean_confidence=None,
             char_count=len(text), processing_ms=(time.perf_counter() - t0) * 1000,
-            width=probe.width, height=probe.height, is_blank=False,
+            width=probe.width, height=probe.height, is_blank=False, words=words,
         )
 
     image = pdf_probe.render_page_image(doc, page_number)
@@ -108,13 +109,15 @@ def _run_form3_analysis(conn, document, run_id: int, pages: list[PageOutcome]) -
         try:
             form3_pages = []
             for outcome in pages:
-                if outcome.method != "ocr" or not outcome.words:
+                if not outcome.words:
                     continue
                 image = pdf_probe.render_page_image(doc, outcome.page_number)
                 gray = ocr.preprocessed_page_array(image)
                 form3_pages.append(Form3Page(
                     page_number=outcome.page_number, text=outcome.text,
-                    words=outcome.words, mean_confidence=outcome.mean_confidence,
+                    words=outcome.words,
+                    # A computer-made page has no OCR doubt to report.
+                    mean_confidence=100.0 if outcome.method == "native" else outcome.mean_confidence,
                     gray=gray,
                 ))
         finally:

@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from rera_pipeline import ocr, pdf_probe  # noqa: E402
+from rera_pipeline import ocr, pdf_probe, pipeline  # noqa: E402
 from rera_pipeline.form3 import analyse_form3  # noqa: E402
 from rera_pipeline.form3.analyser import Page  # noqa: E402
 
@@ -41,19 +41,20 @@ FINANCE_ROWS = {"own": r"own", "secured": r"(?<!un)secured", "unsecured": r"unse
 
 
 def read_pages(document: str) -> list[Page]:
-    version = hashlib.sha256(Path(ocr.__file__).read_bytes()).hexdigest()[:10]
+    version = hashlib.sha256(b"".join(
+        Path(module.__file__).read_bytes() for module in (ocr, pdf_probe))).hexdigest()[:10]
     cached = CACHE / f"{document}-{version}.pkl"
     if cached.exists():
         return pickle.loads(cached.read_bytes())
     pdf = pdf_probe.open_document(str(DATASET / f"{document}.pdf"))
     pages = []
     for number in range(1, pdf.page_count + 1):
-        probe = pdf_probe.probe_page(pdf, number)
-        if probe.is_blank or probe.is_native_usable:
+        outcome = pipeline.process_page(pdf, number)
+        if not outcome.words:
             continue
         image = pdf_probe.render_page_image(pdf, number)
-        result = ocr.ocr_image(image)
-        pages.append(Page(number, result.text, result.words, result.mean_confidence,
+        confidence = 100.0 if outcome.method == "native" else outcome.mean_confidence
+        pages.append(Page(number, outcome.text, outcome.words, confidence,
                           ocr.preprocessed_page_array(image)))
     CACHE.mkdir(parents=True, exist_ok=True)
     for stale in CACHE.glob(f"{document}-*.pkl"):

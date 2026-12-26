@@ -79,6 +79,10 @@ OCR_LANGUAGE = "eng+mar" if {"eng", "mar"} <= _LANGS else "eng"
 # Trial setting from DEV-4's extraction-methods-and-risks.md: ~300 DPI,
 # not a measured optimum.
 RENDER_DPI = 300
+# Some scanners declare a page several times the size of the paper, and 300 DPI
+# then blows the scan up until its digits no longer read. No page is rendered
+# longer than this: legal paper at 300 DPI (4200 px) still fits under it.
+MAX_RENDER_LONG_SIDE = 4400
 
 # A page whose rendered pixmap has fewer than this many non-white pixels
 # (after a light threshold) is treated as a blank-page candidate and OCR

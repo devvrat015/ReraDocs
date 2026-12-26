@@ -118,7 +118,7 @@
   {% endfor %}
   <table>
     <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Ready reckoner value</th><th>Page</th></tr>
-    {% for r in a.unsold_rows[:80] %}
+    {% for r in a.unsold_rows[:2000] %}
     <tr><td>{{ r.get('serial_no') or '&mdash;'|safe }}</td><td>{{ r.wing or '&mdash;'|safe }}</td>
         <td>{{ r.unit_number or '&mdash;'|safe }}</td><td>{{ r.carpet_area or '&mdash;'|safe }}</td>
         <td>{{ money(r.ready_reckoner_valuation) }}</td><td>{{ r.page }}</td></tr>
@@ -129,7 +129,7 @@
         <th>{{ money(t.ready_reckoner_valuation) }}</th><th>{{ t.page or '' }}</th></tr>
     {% endif %}
   </table>
-  {% if a.unsold_rows|length > 80 %}<p class="muted">Showing the first 80 of {{ a.unsold_rows|length }}.</p>{% endif %}
+  {% if a.unsold_rows|length > 2000 %}<p class="muted">Showing the first 2000 of {{ a.unsold_rows|length }}.</p>{% endif %}
 </div>
 {% endif %}
 

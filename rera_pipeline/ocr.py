@@ -222,7 +222,7 @@ def _overlaps(a: "Word", b: "Word") -> bool:
     return smaller > 0 and w * h > 0.3 * smaller
 
 
-def _text_from_words(words: list["Word"]) -> str:
+def text_from_words(words: list["Word"]) -> str:
     """Flat page text, one visual line per line, left to right."""
     if not words:
         return ""
@@ -336,7 +336,7 @@ def ocr_image(img: Image.Image) -> OcrResult:
 
     confidences = [int(w.confidence) for w in words]
     return OcrResult(
-        text=_text_from_words(words),
+        text=text_from_words(words),
         mean_confidence=float(np.mean(confidences)) if confidences else 0.0,
         word_confidences=confidences,
         words=words,
