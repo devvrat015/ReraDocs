@@ -107,6 +107,10 @@ SUBJECT_PROJECT_BARE_RE = re.compile(
 SUBJECT_PROJECT_QUOTED_RE = re.compile(
     r'Certificate of Financial Progress of\s*["“]([^"”]{2,70})["”]', re.IGNORECASE)
 
+DEVELOPED_BY_COMPANY_RE = re.compile(
+    r"developed by\s+((?:M/s\s+)?[A-Z][A-Za-z&' ]{2,60}?(?:Private Limited|Pvt\.? Ltd\.?|Limited|LLP))\b")
+TITLE_PROJECT_RE = re.compile(r"\(\s*FOR\s+PROJECT\s+([^)\n]{3,60}?)\s*\)", re.IGNORECASE)
+
 # --- cost table line items ----------------------------------------------
 # (key, display label, matching pattern)
 # --- progress / withdrawal summary --------------------------------------
@@ -159,6 +163,11 @@ MEMBERSHIP_RE = re.compile(r"(?:Membership\s+(?:No|Number)|M\.?\s?(?:No|Number))
 UDIN_RE = re.compile(r"UDIN(?:\s*No\.?)?\s*[:\-]?\s*([0-9A-Z]{15,22})", re.IGNORECASE)
 CA_FIRM_RE = re.compile(r"chartered\s+account", re.IGNORECASE)
 DATE_RE = re.compile(r"\b([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})\b")
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"
+# A signing date in figures or in words ("September 30th, 2025").
+SIGN_DATE = (rf"(\b\d{{1,2}}[./\-]\d{{1,2}}[./\-]\d{{2,4}}\b"
+             rf"|\b{_MONTH}[ \t]+\d{{1,2}}(?:st|nd|rd|th)?,?[ \t]+\d{{4}}"
+             rf"|\b\d{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH},?[ \t]+\d{{4}})")
 PLACE_RE = re.compile(r"Place\s*[:\-]+\s*\.?\s*([A-Za-z]{3,20})", re.IGNORECASE)
 
 # --- section anchors ------------------------------------------------------
@@ -195,10 +204,14 @@ DEPOSIT_RULE_RE = re.compile(r"(70|100)\s*%")
 TABLE_B_HEADING = _any("Table B", "Actual Cost Incurred on the Project")
 TABLE_C_HEADING = re.compile(
     r"Table\s+C|Annexure\s*-?\s*A\b"
+    # "Sold Inventory" alone on its line: it often reads when "Table C" does not.
+    r"|^\W*Sold\s+(?:Inventory|Units?)\W*$"
     r"|Statement\s+(?:of|for)\s+[Cc]alculation\s+of\s+Receivables", re.IGNORECASE)
-# Either the full title anywhere, or "Unsold Inventory" alone on its line.
+# Either the full title anywhere, or "Unsold Inventory" alone on its line, or a
+# "calculation of Unsold Inventory" title ("Inv\w+": OCR misspells the word).
 READY_RECKONER_SECTION = re.compile(
-    r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+(?:Inventory|Units?)\W*$", re.IGNORECASE)
+    r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+(?:Inventory|Units?)\W*$"
+    r"|calculation\s+of\s+Unsold\s+Inv\w+", re.IGNORECASE)
 TABLE_D_HEADING = _any("Table D", "Comparison between Balance Cost",
                        "ADDITIONAL INFORMATION FOR ONGOING PROJECT",
                        "Estimated Balance Cost to Complete")

@@ -118,6 +118,8 @@ class UnitRow:
     remarks: Optional[str] = None
     page: Optional[int] = None
     raw_cells: list[str] = field(default_factory=list)
+    # Why a person should look at this row on the page, if they should.
+    check: Optional[str] = None
 
 
 @dataclass

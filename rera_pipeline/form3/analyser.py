@@ -16,6 +16,7 @@ from .grid import (
     empty_band_ranges, is_money, is_numeric, normalize_amount,
     rows_from_rules,
 )
+from .summary_tables import read_as_block, read_summary_tables
 from .cost_tables import DEVELOPMENT_KEYS, LAND_KEYS, read_cost_tables
 from .unit_tables import read_tables
 from .schema import CostLine, Form3Analysis, Section, UnitRow, Value
@@ -238,12 +239,114 @@ def analyse_form3(pages: list[Page], document_id: Optional[str] = None,
     _extract_reconciliation(analysis, views)
     _extract_bank_and_finance(analysis, views)
     _extract_bank_accounts(analysis, views)
+    _fill_from_template(analysis, views)
+    _reread_summary_pages(analysis, views)
+    _apply_deposit_rule(analysis, views)
     _extract_ca_comments(analysis, views)
     _extract_signoff(analysis, views)
 
     analysis.checks = run_checks(analysis)
     _add_coverage_warnings(analysis)
     return analysis
+
+
+def _fill_from_template(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """Figures the readers above missed, found by the form's prescribed wording."""
+    several_accounts = len(analysis.bank_accounts) > 1
+    for field, value in read_summary_tables(views).items():
+        if several_accounts and field.startswith("bank_"):
+            continue  # one account's figure would not answer for all of them
+        held = getattr(analysis, field)
+        # A lone digit is a row number, not an unsold area.
+        stray = field == "unsold_area" and held.amount and float(held.amount) < 10
+        # Sale proceeds equal to the area are the line above read twice.
+        if field == "estimated_unsold_proceeds":
+            area = analysis.unsold_area.amount
+            stray = bool(held.amount and area and float(held.amount) == float(area))
+        if not held.found or stray:
+            setattr(analysis, field, value)
+
+
+def _reread_summary_pages(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """On faint scans Tesseract's page layout loses figures that it reads when
+    the page is taken as a single block. Only for figures still missing."""
+    fields = ("gross_withdrawable", "amount_withdrawn", "net_withdrawable",
+              "balance_cost_to_complete", "balance_receivables_sold")
+    missing = [f for f in fields if not getattr(analysis, f).found]
+    pages = {getattr(analysis, f).page for f in fields if getattr(analysis, f).found}
+    if not missing or not pages:
+        return
+    for view in views:
+        if view.number not in pages or view.page.gray is None:
+            continue
+        words = read_as_block(view.page.gray)
+        again = _PageView(Page(view.number, ocr.text_from_words(words), words,
+                               view.confidence, view.page.gray))
+        for field, value in read_summary_tables([again]).items():
+            # A second reading can return a fragment of a figure: whole amounts only.
+            if (field in missing and field != "gross_withdrawable" and is_money(value.raw_text)
+                    and not getattr(analysis, field).found):
+                setattr(analysis, field, value)
+        _confirm_gross(analysis, again)
+
+
+def _confirm_gross(analysis: Form3Analysis, view: _PageView) -> None:
+    """Gross is withdrawn plus net, so it is taken only where the page prints that sum."""
+    withdrawn, net = analysis.amount_withdrawn.amount, analysis.net_withdrawable.amount
+    if analysis.gross_withdrawable.found or not (withdrawn and net):
+        return
+    total = str(int(float(withdrawn) + float(net)))
+    if any(total in re.sub(r"\D", "", row.text) for row in view.rows):
+        analysis.gross_withdrawable = Value(
+            amount=total, raw_text=total, page=view.number,
+            confidence=view.confidence, status="found")
+
+
+def _apply_deposit_rule(analysis: Form3Analysis, views: list[_PageView]) -> None:
+    """70% or 100% of the receivables is deposited. The question prints both, so
+    take the case the certificate marks, else apply the form's own rule."""
+    if analysis.deposit_rule_percent.raw_text == "NA":
+        return
+    receivables, cost = analysis.estimated_total_receivables, analysis.balance_cost_to_complete
+    due = None
+    if receivables.amount and cost.amount:
+        due = "70" if float(receivables.amount) > float(cost.amount) else "100"
+    marked = _marked_deposit_case(analysis, views)
+    percent, page = marked or (due, receivables.page)
+    if not percent:
+        return
+    analysis.deposit_rule_percent = Value(
+        amount=percent, raw_text=f"{percent}%", page=page,
+        confidence=receivables.confidence, status="found")
+    if marked and due and percent != due:
+        analysis.warnings.append(
+            f"The certificate marks {percent}% for the designated account, but its own "
+            f"receivables and balance cost call for {due}%. Check this on the page.")
+
+
+def _marked_deposit_case(analysis: Form3Analysis,
+                         views: list[_PageView]) -> Optional[tuple[str, int]]:
+    """The percentage written in the figures column, or else the one case line
+    given an amount."""
+    pages = _section_pages(analysis, "reconciliation")
+    for view in (v for v in views if v.number in pages):
+        width = view.page.gray.shape[1] if view.page.gray is not None else 2500
+        written, filled = set(), []
+        for percent, wording in (("70", r"greater\s+than\s+1"), ("100", r"lesser\s+than\s+1")):
+            for index, row in view.find_rows(re.compile(wording, re.IGNORECASE), skip_claimed=False):
+                # Its value, not its line, says which: one line may hold both cases.
+                for near in view.rows[max(index - 1, 0):index + 3]:
+                    for word in near.words:
+                        mark = re.fullmatch(r"(70|100)%", word.text.strip(" |"))
+                        if mark and word.x0 > 0.7 * width:
+                            written.add(mark.group(1))
+                band = view.band_for(row)
+                if band and any(is_money(w.text) for w in band.words):
+                    filled.append(percent)
+        for marked in (written, filled):
+            if len(marked) == 1:
+                return next(iter(marked)), view.number
+    return None
 
 
 # --- sections & layout ----------------------------------------------------
@@ -433,6 +536,7 @@ def _flatten(text: str) -> str:
     keeping that signal for `_NAME_END` to terminate on.
     """
     text = re.sub(r"\n{2,}", ". ", text)
+    text = re.sub(r"\b[Mm]/[sS]\.\s*", "M/s ", text)
     return text.replace("\n", " ")
 
 
@@ -457,8 +561,11 @@ def _extract_header_from_compliance_sentence(analysis: Form3Analysis, views: lis
     nothing, so it never overrides a direct "Project Name:" / "Promoter's
     Name:" match.
     """
-    if analysis.promoter.status != "found":
-        found = _first_match_any(views, [L.DEVELOPED_BY_RE, L.COMPLIANCE_PROMOTER_RE])
+    held = analysis.promoter.raw_text or ""
+    garbled = not held.isascii() or re.fullmatch(r"M/?s\.?", held)
+    if analysis.promoter.status != "found" or garbled:
+        found = _first_match_any(views, [L.DEVELOPED_BY_RE, L.COMPLIANCE_PROMOTER_RE]
+                                 + ([L.DEVELOPED_BY_COMPANY_RE] if garbled else []))
         if found:
             name, view = found
             analysis.promoter = Value(
@@ -469,7 +576,7 @@ def _extract_header_from_compliance_sentence(analysis: Form3Analysis, views: lis
         found = _first_match_any(views, [
             L.COMPLIANCE_PROJECT_QUOTED_RE, L.COMPLIANCE_PROJECT_LABELED_RE,
             L.SUBJECT_PROJECT_QUOTED_RE, L.COMPLIANCE_PROJECT_BARE_RE,
-            L.SUBJECT_PROJECT_BARE_RE,
+            L.SUBJECT_PROJECT_BARE_RE, L.TITLE_PROJECT_RE,
         ])
         if found:
             name, view = found
@@ -729,7 +836,9 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
             _lines_between(views, annexure_a, annexure_b) if annexure_a
             else _lines_between(views, sold_start, end), unsold=False)
         analysis.sold_rows, analysis.sold_subtotals = table.rows, table.subtotals
-        printed = _printed_total_row(views, sold_start, end)
+        printed = _printed_total_row(views, sold_start, end) or table.total
+        if printed and not _roughly_adds_up(printed):
+            printed = None  # a garbled reading of the total row
         if printed:
             analysis.sold_totals = printed
             analysis.sold_totals_source = "printed"
@@ -741,9 +850,9 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
         # balance triple of the sold table.
         if annexure_b:
             unsold_start, end = annexure_b, None
-        analysis.unsold_rows = read_tables(
-            _lines_between(views, unsold_start, end), unsold=True).rows
-        total = _printed_total_row(views, unsold_start, end, count=1)
+        table = read_tables(_lines_between(views, unsold_start, end), unsold=True)
+        analysis.unsold_rows = table.rows
+        total = _printed_total_row(views, unsold_start, end, count=1) or table.total
         if total:
             analysis.unsold_totals = total
         for view in views:
@@ -761,6 +870,14 @@ def _extract_receivables(analysis: Form3Analysis, views: list[_PageView]) -> Non
             analysis.sold_totals_source = "row_sum"
 
     _warn_if_rows_incomplete(analysis)
+
+
+def _roughly_adds_up(total: UnitRow) -> bool:
+    """Price is received plus balance, give or take unidentified receipts."""
+    if not (total.consideration and total.received and total.balance):
+        return True
+    price = float(total.consideration)
+    return abs(price - float(total.received) - float(total.balance)) <= 0.2 * abs(price)
 
 
 def _referred_annexure(views: list[_PageView], letter: str) -> Optional[_Anchor]:
@@ -836,7 +953,8 @@ def _printed_total_row(views: list[_PageView], start: _Anchor,
             position = _position_of(view, row)
             if position < start or (end is not None and not (position < end)):
                 continue
-            if not re.search(r"\bTOTAL\b", row.text, re.IGNORECASE):
+            if (not re.search(r"\bTOTAL\b", row.text, re.IGNORECASE)
+                    or re.search(r"Funds|Cost|Borrowed", row.text, re.IGNORECASE)):
                 continue
             numbers = [normalize_amount(w.text)
                        for w in sorted(row.words, key=lambda w: w.x0)
@@ -924,23 +1042,9 @@ def _extract_reconciliation(analysis: Form3Analysis, views: list[_PageView]) -> 
                     confidence=marker.confidence, status="found")
                 return
 
-    # Where the 70% and 100% cases are separate lines, the one given an amount applies.
-    for view in scope:
-        filled = []
-        for percent, wording in (("70", r"greater\s+than\s+1"), ("100", r"lesser\s+than\s+1")):
-            for _, row in view.find_rows(re.compile(wording, re.IGNORECASE), skip_claimed=False):
-                band = view.band_for(row)
-                if band and any(is_money(w.text) for w in band.words):
-                    filled.append(percent)
-        if len(filled) == 1:
-            analysis.deposit_rule_percent = Value(
-                amount=filled[0], raw_text=f"{filled[0]}%", page=view.number,
-                confidence=view.confidence, status="found")
-            return
-
     for view in scope:
         match = L.DEPOSIT_RULE_RE.search(view.page.text)
-        if match:
+        if match and len(set(L.DEPOSIT_RULE_RE.findall(view.page.text))) == 1:
             analysis.deposit_rule_percent = Value(
                 amount=match.group(1), raw_text=match.group(0),
                 page=view.number, confidence=view.confidence, status="found")
@@ -1060,6 +1164,8 @@ def _extract_bank_accounts(analysis: Form3Analysis, views: list[_PageView]) -> N
                     account[key] = normalize_amount(amounts[-1].text)
                 elif words and NIL_RE.match(words[-1].text.strip(" |")):
                     account[key] = "-"
+                elif words and re.fullmatch(r"0(?:\.00)?", words[-1].text.strip(" |")):
+                    account[key] = "0"
 
     # The account's own block is more reliable than a "Deposits" found anywhere
     # ("security deposits" sits in the cost tables).
@@ -1135,10 +1241,10 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
         if analysis.ca_name.status != "found":
             # The signatory's name sits on the line(s) just above the membership number.
             match = re.search(
-                r"\b(CA\.?[ \t]+[A-Z][A-Za-z.]*(?:[ \t]+(?!Date\b|Place\b)[A-Z][A-Za-z.]*){1,3})[^\n]*\n"
+                r"\b(CA\.?[ \t]+[A-Z][A-Za-z.]*(?:[ \t]+(?!Date\b|Place\b)(?:[A-Z][A-Za-z.]*|0\.)){1,3})[^\n]*\n"
                 r"(?:[^\n]*\n){0,2}?[^\n]*(?:Membership|\bM\.?[ \t]?No\b)", text)
             if match:
-                name = re.sub(r"(?:[ \t]+[A-Z]{1,2})+$", "", match.group(1))
+                name = re.sub(r"(?:[ \t]+[A-Z]{1,2})+$", "", match.group(1)).replace(" 0.", " O.")
                 analysis.ca_name = Value(raw_text=name, page=view.number,
                                          confidence=view.confidence, status="found")
         if analysis.ca_udin.status != "found":
@@ -1209,6 +1315,15 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
                                          confidence=view.confidence, status="found")
                 break
 
+    if analysis.ca_name.status != "found":
+        for view in views:
+            match = re.search(r"([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,2})[\s,|]+B\.?[ \t]?Com[.,]*[ \t]+[FA]\.?C\.?A\b",
+                              view.page.text)
+            if match:
+                analysis.ca_name = Value(raw_text=match.group(1), page=view.number,
+                                         confidence=view.confidence, status="found")
+                break
+
     # The sign-off's UDIN comes last; an earlier one may be a superseded
     # certificate quoted in the comments. After the year and membership number
     # come six letters, so a zero there is an "O".
@@ -1219,6 +1334,16 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
             udin = udin[:8] + udin[8:14].replace("0", "O") + udin[14:]
         analysis.ca_udin = Value(raw_text=udin, page=view.number,
                                  confidence=view.confidence, status="found")
+
+    for view in views:
+        match = re.search(
+            r"\bFor[ \t]+([A-Z][A-Za-z.]*(?:[ \t]+[A-Za-z.]+){0,3}?[ \t]*&[ \t]*"
+            r"(?:(?:Co|CO)[ \t]?LLP|Co\b\.?|Associates(?:[ \t]+LLP)?))", view.page.text)
+        if match and re.search(r"Chartered|Membership|\bFRN\b|UDIN", view.page.text, re.IGNORECASE):
+            firm = re.sub(r"(?i)\bco[ \t]?llp$", "Co LLP", match.group(1))
+            analysis.ca_firm = Value(raw_text=firm, page=view.number,
+                                     confidence=view.confidence, status="found")
+            break
 
     if analysis.ca_firm.raw_text:
         analysis.ca_firm.raw_text = re.sub(r"^For\s+", "", analysis.ca_firm.raw_text)
@@ -1272,7 +1397,7 @@ def _extract_signoff(analysis: Form3Analysis, views: list[_PageView]) -> None:
     for view in reversed(views):
         if not L.CA_FIRM_RE.search(view.page.text):
             continue
-        match = re.search(r"Date\s*[:\-]+\s*" + L.DATE_RE.pattern, view.page.text, re.IGNORECASE)
+        match = re.search(r"Date\s*[:\-]+\s*" + L.SIGN_DATE, view.page.text, re.IGNORECASE)
         if match:
             analysis.certificate_date = Value(raw_text=match.group(1), page=view.number,
                                               confidence=view.confidence, status="found")

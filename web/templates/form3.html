@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Form 3 analysis - {{ doc.filename }}{% endblock %}
-{% macro val(v) %}{% if v.amount %}{{ "{:,}".format(v.amount|float|round|int) }}{% elif v.raw_text %}{{ v.raw_text }}{% else %}&mdash;{% endif %}{% endmacro %}
+{% macro val(v) %}{% if v.amount %}{{ "{:,}".format(v.amount|float|round|int) }}{% elif v.raw_text %}{{ v.raw_text }}{% else %}&mdash;{% endif %}{% if v.status == 'ambiguous' %} <span class="badge ambiguous" title="{{ (v.validation_errors or [''])|first }}">please check</span>{% endif %}{% endmacro %}
+{% macro num(a) %}{{ "{:,.2f}".format(a|float).replace('.00', '') }}{% endmacro %}
 {% macro money(a) %}{% if a %}{{ "{:,}".format(a|float|round|int) }}{% else %}&mdash;{% endif %}{% endmacro %}
 {% block content %}
 <p><a href="/documents/{{ doc.id }}">&larr; Back to document</a></p>
@@ -33,6 +34,24 @@
   </table>
 </div>
 
+{% set failed = a.checks|selectattr('status', 'equalto', 'failed')|list %}
+{% set unverified = a.checks|selectattr('rule', 'in', ['sold_rows_total', 'unsold_rows_total'])|list %}
+{% set sold_doubt = a.sold_rows|selectattr('check')|list|length %}
+{% set unsold_doubt = a.unsold_rows|selectattr('check')|list|length %}
+<div class="card">
+  <h2>Please check before using</h2>
+  {% if failed or unverified or sold_doubt or unsold_doubt %}
+  <ul>
+    {% for c in failed %}<li><span class="badge not_found">does not match</span> {{ c.description }}{% if c.expected is not none and c.observed is not none %} &mdash; expected {{ num(c.expected) }}, found {{ num(c.observed) }}{% endif %}</li>{% endfor %}
+    {% for c in unverified %}<li><span class="badge ambiguous">not verified</span> {{ c.message }}</li>{% endfor %}
+    {% if sold_doubt %}<li><span class="badge ambiguous">rows</span> {{ sold_doubt }} of {{ a.sold_rows|length }} sold rows are marked below</li>{% endif %}
+    {% if unsold_doubt %}<li><span class="badge ambiguous">rows</span> {{ unsold_doubt }} of {{ a.unsold_rows|length }} unsold rows are marked below</li>{% endif %}
+  </ul>
+  {% else %}
+  <p class="muted">Every check that could be run passed. That does not prove every value is right.</p>
+  {% endif %}
+</div>
+
 <div class="card">
   <h2>Consistency checks</h2>
   <p class="muted">The document checked against itself. A failure means either a misread digit or a genuine inconsistency &mdash; both need a human to look at the page.</p>
@@ -57,8 +76,8 @@
     {% for line in a.cost_lines %}
     <tr>
       <td>{{ line.label }}</td>
-      <td>{{ val(line.estimated) }}{% if line.estimated.status == 'ambiguous' %} <span class="badge ambiguous">check</span>{% endif %}</td>
-      <td>{{ val(line.incurred) }}{% if line.incurred.status == 'ambiguous' %} <span class="badge ambiguous">check</span>{% endif %}</td>
+      <td>{{ val(line.estimated) }}</td>
+      <td>{{ val(line.incurred) }}</td>
     </tr>
     {% endfor %}
     <tr><th>{{ a.subtotal_land.label }}</th><td><strong>{{ val(a.subtotal_land.estimated) }}</strong></td><td><strong>{{ val(a.subtotal_land.incurred) }}</strong></td></tr>
@@ -75,7 +94,7 @@
     <tr><th>Already withdrawn</th><td>{{ val(a.amount_withdrawn) }}</td></tr>
     <tr><th>Net withdrawable under this certificate</th>
         <td><strong>{{ val(a.net_withdrawable) }}</strong>
-        {% if a.net_withdrawable.status == 'ambiguous' %}<span class="badge ambiguous">failed a check &mdash; verify</span>{% endif %}</td></tr>
+        </td></tr>
   </table>
 </div>
 
@@ -99,11 +118,11 @@
 
   {% if a.sold_rows %}
   <table>
-    <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Consideration</th><th>Received</th><th>Balance</th><th>Page</th></tr>
+    <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Consideration</th><th>Received</th><th>Balance</th><th>Page</th><th>Please check</th></tr>
     {% for r in a.sold_rows[:2000] %}
     <tr><td>{{ r.get('serial_no') or '&mdash;'|safe }}</td><td>{{ r.wing or '&mdash;'|safe }}</td><td>{{ r.unit_number or '&mdash;'|safe }}</td>
         <td>{{ r.carpet_area or '&mdash;'|safe }}</td><td>{{ money(r.consideration) }}</td>
-        <td>{{ money(r.received) }}</td><td>{{ money(r.balance) }}</td><td>{{ r.page }}</td></tr>
+        <td>{{ money(r.received) }}</td><td>{{ money(r.balance) }}</td><td>{{ r.page }}</td><td>{% if r.check %}<span class="badge ambiguous">{{ r.check }}</span>{% endif %}</td></tr>
     {% endfor %}
   </table>
   {% if a.sold_rows|length > 2000 %}<p class="muted">Showing the first 2000 of {{ a.sold_rows|length }}.</p>{% endif %}
@@ -117,11 +136,11 @@
   <p>Ready reckoner rate, {{ r.floors }} floor: <strong>{{ money(r.rate) }}</strong></p>
   {% endfor %}
   <table>
-    <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Ready reckoner value</th><th>Page</th></tr>
+    <tr><th>S.No</th><th>Wing</th><th>Unit</th><th>Carpet area</th><th>Ready reckoner value</th><th>Page</th><th>Please check</th></tr>
     {% for r in a.unsold_rows[:2000] %}
     <tr><td>{{ r.get('serial_no') or '&mdash;'|safe }}</td><td>{{ r.wing or '&mdash;'|safe }}</td>
         <td>{{ r.unit_number or '&mdash;'|safe }}</td><td>{{ r.carpet_area or '&mdash;'|safe }}</td>
-        <td>{{ money(r.ready_reckoner_valuation) }}</td><td>{{ r.page }}</td></tr>
+        <td>{{ money(r.ready_reckoner_valuation) }}</td><td>{{ r.page }}</td><td>{% if r.check %}<span class="badge ambiguous">{{ r.check }}</span>{% endif %}</td></tr>
     {% endfor %}
     {% set t = a.get('unsold_totals') %}
     {% if t %}

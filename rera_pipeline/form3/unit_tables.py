@@ -26,13 +26,15 @@ from .schema import UnitRow
 ROLE_WORDS = (
     ("received", r"received|collected"),
     ("balance", r"balance|receivable"),
-    ("value", r"consideration|agreement|allot|reckon|recknor|\bA\.?S\.?R\b|valuation"),
+    ("value", r"consideration|agreement|allot|reckon|recknor|\bA\.?S\.?R\b|valuation|\bvalue\b"),
     ("area", r"carpet|\barea\b"),
     ("serial", r"\bsr?\.?\s*n[o0]\b|serial"),
     ("unit", r"fla.{0,2}t(?:\b|\s*n)|unit\s*n|shop|apartment|tenement"),
     ("wing", r"\bwing\b|tower"),
     ("name", r"building|description|particular"),
+    ("rate", r"\brate\b"),
 )
+_RATE_HEADING = re.compile(r"(?:ready\s+)?reck\w*\s+rate", re.IGNORECASE)
 MONEY_ROLES = ("value", "received", "balance")
 _NIL = re.compile(r"^(?:-+|nil|n\.?a\.?)$", re.IGNORECASE)
 _RATE_SENTENCE = re.compile(r"per\s+sq|per\s+sm\b|\bmet(?:er|re)\b|floor\s+R|floor\s+[^\s()]{1,5}\s*[0-9]{4,}\s*$", re.IGNORECASE)
@@ -193,11 +195,18 @@ def _column_of(bounds, x: float) -> int:
     return next(i for i, (low, high) in enumerate(bounds) if low <= x < high)
 
 
+def _as_rate(heading: str) -> str:
+    """"Ready Reckoner Rate" heads rates, not values; word count is kept."""
+    return _RATE_HEADING.sub(lambda m: " ".join(["rate"] * len(m.group(0).split())), heading)
+
+
 def _roles(bounds, header: list[Row], data: list[Row]) -> list[Optional[str]]:
     texts = [""] * len(bounds)
     for row in header:
         for word in sorted(row.words, key=lambda w: w.x0):
             texts[_column_of(bounds, word.cx)] += " " + word.text
+    texts = [_as_rate(text) for text in texts]
+
     def named(text: str) -> list[tuple[str, int]]:
         hits = [(role, m.start()) for role, pattern in ROLE_WORDS
                 for m in [re.search(pattern, text, re.IGNORECASE)] if m]
@@ -278,6 +287,57 @@ def _name_amount_column(roles: list, bounds, data: list[Row]) -> list:
     return roles
 
 
+def _column_cells(bounds, data: list[Row]) -> list[list[list[Word]]]:
+    """For each column, each line's words in it."""
+    cells = [[[] for _ in data] for _ in bounds]
+    for line, row in enumerate(data):
+        for word in row.words:
+            cells[_column_of(bounds, word.cx)][line].append(word)
+    return cells
+
+
+def _money_by_arithmetic(roles: list, bounds, data: list[Row]) -> list:
+    """Price = received + balance picks out the three money columns of a sold
+    table even when their headings were misread."""
+    if len(data) < 5:
+        return roles
+    amounts = [[_amount(words) for words in column] for column in _column_cells(bounds, data)]
+    money = [i for i, column in enumerate(amounts)
+             if sum(bool(a) and abs(float(a)) >= 1000 for a in column) >= 0.3 * len(data)]
+
+    def agreeing(i, j, k) -> int:
+        return sum(bool(_adds_up(*row)) for row in zip(amounts[i], amounts[j], amounts[k]))
+
+    found = max(itertools.combinations(money, 3), key=lambda c: agreeing(*c), default=None)
+    if not found or agreeing(*found) < 0.5 * len(data):
+        return roles
+    held = [next((i for i, r in enumerate(roles) if r == name), None) for name in MONEY_ROLES]
+    if None not in held and agreeing(*held) >= 0.8 * agreeing(*found):
+        return roles
+    roles = [None if r in MONEY_ROLES else r for r in roles]
+    for column, name in zip(found, MONEY_ROLES):
+        roles[column] = name
+    return roles
+
+
+def _carpet_by_size(roles: list, bounds, data: list[Row]) -> list:
+    """Of two columns of areas, carpet is the large one (terrace is the small)."""
+    medians = {}
+    for i, column in enumerate(_column_cells(bounds, data)):
+        values = [_area(words) for words in column]
+        decimals = [float(v) for v in values if v and re.fullmatch(r"\d{1,4}\.\d{2}", v)]
+        if len(decimals) >= 0.6 * len(data):
+            medians[i] = float(np.median(decimals))
+    if not medians or "area" not in roles:
+        return roles
+    largest = max(medians, key=medians.get)
+    held = roles.index("area")
+    if held != largest and medians.get(held, 0.0) < 0.5 * medians[largest]:
+        roles = list(roles)
+        roles[held], roles[largest] = None, "area"
+    return roles
+
+
 def _roles_in_order(header: list[Row]) -> list[str]:
     """The roles the headings name, left to right, each once.
 
@@ -286,7 +346,7 @@ def _roles_in_order(header: list[Row]) -> list[str]:
     first: dict[str, float] = {}
     for row in header:
         words = sorted(row.words, key=lambda w: w.x0)
-        text = " ".join(w.text for w in words)
+        text = _as_rate(" ".join(w.text for w in words))
         for role, pattern in ROLE_WORDS:
             match = re.search(pattern, text, re.IGNORECASE)
             if not match:
@@ -331,6 +391,50 @@ def _text(words: list[Word], in_order: bool = False) -> Optional[str]:
     return joined or None
 
 
+def _read_skipped_columns(view, data: list[Row]) -> None:
+    """Tesseract's page layout can skip a narrow column whole. Where most lines
+    have ink at one place that no word covers, read those cells on their own."""
+    gray = view.page.gray
+    if gray is None or len(data) < 5:
+        return
+    top = max(0, int(min(r.y0 for r in data)) - 10)
+    region = gray[top:int(max(r.y1 for r in data)) + 10].copy()
+    region[ocr._rule_mask(region) > 0] = 255
+    ink = region < 128
+    spans = [(max(0, int(r.y0) - top), int(r.y1) - top) for r in data]
+    missed = []  # per line: ink that no word accounts for
+    for row, (y0, y1) in zip(data, spans):
+        line = ink[y0:y1].copy()
+        for word in row.words:
+            line[:, max(0, word.x0 - 6):word.x1 + 7] = False
+        missed.append(line.sum(axis=0) >= 3)
+    on = np.sum(missed, axis=0) >= max(3, 0.2 * len(data))
+    runs: list[list[int]] = []
+    for x in np.flatnonzero(on):
+        if runs and x - runs[-1][1] <= 20:
+            runs[-1][1] = int(x)
+        else:
+            runs.append([int(x), int(x)])
+    for low, high in runs:
+        if not 8 <= high - low <= 0.25 * region.shape[1]:
+            continue
+        if sum(line[low:high + 1].any() for line in missed) < 0.6 * len(data):
+            continue
+        for row, (y0, y1) in zip(data, spans):
+            cell = ink[y0:y1, max(0, low - 4):high + 5]
+            columns = np.flatnonzero(cell.sum(axis=0) >= 3)
+            if len(columns) < 5:
+                continue
+            box = (low - 8, y0 - 5, high + 9, y1 + 5)
+            text = " ".join(ocr.read_text(region, box).split()).strip(" |[](){}.,;:_~-'‘’\"“”")
+            if not re.search(r"[A-Za-z0-9]", text):
+                text = next(iter(ocr.read_number(region, box)), "")
+            if re.search(r"[0-9]", text):
+                x0 = max(0, low - 4)
+                row.words.append(Word(text, 60.0, x0 + int(columns[0]), int(row.y0),
+                                      x0 + int(columns[-1]) + 1, int(row.y1)))
+
+
 def read_tables(sections: list[tuple[object, Row]], unsold: bool) -> TableResult:
     """`sections` is every (page view, line) between a table's start and end."""
     by_view: dict[int, list[tuple[object, Row]]] = {}
@@ -346,6 +450,7 @@ def read_tables(sections: list[tuple[object, Row]], unsold: bool) -> TableResult
         data = [r for r in rows if _is_data(r)]
         if not data:
             continue
+        _read_skipped_columns(view, data)
         first = data[0].y0
         candidates = []
         for found in _column_sets(view, data):
@@ -375,11 +480,16 @@ def read_tables(sections: list[tuple[object, Row]], unsold: bool) -> TableResult
             centres = [(low + high) / 2 for low, high in columns]
             roles = [min(previous, key=lambda p: abs(p[1] - c))[0] if previous else r
                      for c, r in zip(centres, roles)]
+        headed = roles  # what a following page without headings copies
+        if not unsold:
+            roles = _money_by_arithmetic(roles, bounds, data)
+        roles = _carpet_by_size(roles, bounds, data)
         if unsold and not previous and not any(r in MONEY_ROLES for r in roles):
             roles = _name_amount_column(roles, bounds, data)
         if len({r for r in roles if r}) < 2 or not any(r in MONEY_ROLES for r in roles):
             continue  # ordinary text that happens to quote a figure
-        previous = [(role, (low + high) / 2) for role, (low, high) in zip(roles, columns)]
+        previous = [(before or role, (low + high) / 2)
+                    for before, role, (low, high) in zip(headed, roles, columns)]
         for row in data:
             line = _Line(row=row, view=view)
             for role, (low, high) in zip(roles, columns):
@@ -433,9 +543,10 @@ def _build(result: TableResult, lines: list[_Line], unsold: bool) -> None:
                 continue
             readings = [a for a in (_amount([Word(t, 50.0, 0, 0, 0, 0)])
                                     for t in _reread(line, "value")) if a and float(a) >= 1000]
-            if not readings:
+            if readings:
+                unit_row.ready_reckoner_valuation = readings[0]
+            elif not (unit_row.carpet_area and any(w.text.strip(" |") == "-" for w in cells["_all"])):
                 continue
-            unit_row.ready_reckoner_valuation = readings[0]
 
         joined = " ".join(unit_row.raw_cells)
         if re.search(r"\btotal\b", joined, re.IGNORECASE):
@@ -452,6 +563,7 @@ def _build(result: TableResult, lines: list[_Line], unsold: bool) -> None:
                     if any(r.wing for r in block) else None,
                     "carpet_area": unit_row.carpet_area, "consideration": unit_row.consideration,
                     "received": unit_row.received, "balance": unit_row.balance, "page": unit_row.page,
+                    "value": unit_row.ready_reckoner_valuation,
                 })
                 block = []
                 continue
@@ -461,6 +573,13 @@ def _build(result: TableResult, lines: list[_Line], unsold: bool) -> None:
         block.append(unit_row)
         built.append((line, unit_row))
 
+    if result.total is None and len(result.subtotals) == 1 and not block and len(built) > 10:
+        last = result.subtotals.pop()
+        result.total = UnitRow(
+            granularity="aggregate", page=last["page"], carpet_area=last["carpet_area"],
+            consideration=last["consideration"], received=last["received"], balance=last["balance"],
+            ready_reckoner_valuation=last["value"])
+
     # A line naming no flat is a row only if it carries real money.
     built = [
         (line, row) for line, row in built
@@ -468,6 +587,17 @@ def _build(result: TableResult, lines: list[_Line], unsold: bool) -> None:
             a and abs(float(a)) >= 1000
             for a in (row.consideration, row.received, row.balance, row.ready_reckoner_valuation))
     ]
+    if len(built) > 10:
+        worth = [float(row.consideration or row.ready_reckoner_valuation or 0) for _, row in built]
+        for index in range(len(built) - 1, -1, -1):
+            rest = sum(worth) - worth[index]
+            # A total is close to the sum of the rows, and carries no serial number.
+            if not built[index][1].serial_no and rest and 0.7 * rest <= worth[index] <= 1.3 * rest:
+                total = built.pop(index)[1]
+                total.granularity, total.unit_number, total.wing = "aggregate", None, None
+                total.serial_no, total.remarks = None, None
+                result.total = result.total or total
+                del worth[index]
     _verify(built, unsold)
     if sum(bool(row.unit_number) for _, row in built) >= 0.6 * len(built):
         # Page footers and the like quote numbers but name no flat.
@@ -507,10 +637,62 @@ def _verify(built: list[tuple[_Line, UnitRow]], unsold: bool) -> None:
     else:
         _fit_amounts(built)
     _fit_areas(built)
+    _fit_outliers(built, unsold)
+
+
+def _fit_outliers(built, unsold: bool) -> None:
+    """A figure many times the size of the others has lost a comma or merged
+    with its neighbour. It is read again, and dropped if it stays impossible."""
+    main = "ready_reckoner_valuation" if unsold else "consideration"
+    typical = sorted(float(getattr(r, main)) for _, r in built if getattr(r, main))
+    if len(typical) < 10:
+        return
+    limit = 8 * typical[len(typical) // 2]
+    names = (main,) if unsold else ("consideration", "received", "balance")
+    for line, row in built:
+        if not unsold and _adds_up(row.consideration, row.received, row.balance):
+            continue
+        for name in names:
+            value = getattr(row, name)
+            if not value or abs(float(value)) <= limit:
+                continue
+            role = "value" if name in ("consideration", "ready_reckoner_valuation") else name
+            again = [a for a in (_amount([Word(t, 50.0, 0, 0, 0, 0)]) for t in _reread(line, role))
+                     if a and limit / 24 <= float(a) <= limit]
+            setattr(row, name, max(again, key=again.count) if again else None)
+
+
+def _loose_shape(value: str) -> str:
+    return re.sub(r"[A-Z]+", "A", re.sub(r"[0-9]+", "9", value.upper().replace(" ", "")))
+
+
+def _clean_lettered_flats(built) -> None:
+    """In a table of "A12-101" flats: split off a serial number stuck to the
+    front, and drop or mend a border stroke read as part of the wing letter."""
+    units = [row for _, row in built if row.unit_number]
+    pattern = r"[A-Z]{1,3}\d{0,2}-\d{3,4}"
+    good = [r for r in units if re.fullmatch(pattern, r.unit_number.upper())]
+    if len(good) < 0.35 * len(units) or len(good) < 4:
+        return
+    letters = Counter(r.unit_number[0].upper() for r in good)
+    for row in units:
+        value = row.unit_number.upper()
+        glued = re.fullmatch(rf"\W*(\d{{1,4}})[ |.]*({pattern})", value)
+        if glued:
+            row.serial_no = row.serial_no or glued.group(1)
+            value = glued.group(2)
+        stray = re.fullmatch(r"([A-Z])[IL|](\d{1,2}-\d{3,4})", value)
+        if stray and letters[stray.group(1)] >= 0.5 * len(good):
+            value = stray.group(1) + stray.group(2)
+        towered = re.fullmatch(r"([B8£0])(\d)[-.:](\d{3,4})", value)
+        if towered and letters["B"] >= 0.8 * len(good):
+            value = f"B{towered.group(2)}-{towered.group(3)}"
+        row.unit_number = value
 
 
 def _fit_flats(built) -> None:
     """Flats in one table are numbered alike ("B0802", "A-2", "GMT31406")."""
+    _clean_lettered_flats(built)
     units = [(line, row) for line, row in built if row.unit_number]
     if len(units) < 4:
         return
@@ -562,7 +744,7 @@ def _fit_wings(built) -> None:
     letters = 0
     for _, row in built:
         if row.wing:
-            token = next((t for t in row.wing.split() if re.fullmatch(r"[A-H]|W\d|WING.?\d+", t.upper())), None)
+            token = next((t for t in row.wing.split() if re.fullmatch(r"[A-H]\d?|W\d|WING.?\d+", t.upper())), None)
             if token:
                 row.wing, letters = token.upper(), letters + 1
     usual = Counter(r.wing for _, r in built if r.wing).most_common(1)
@@ -571,10 +753,14 @@ def _fit_wings(built) -> None:
         for _, row in built:
             if row.wing and row.wing != usual[0][0] and row.wing.upper().translate(look) == usual[0][0].translate(look):
                 row.wing = usual[0][0]
+    if sum(bool(r.wing and re.fullmatch(r"B\d", r.wing)) for _, r in built) >= 0.5 * len(built):
+        for _, row in built:  # "81" for "B1"
+            if row.wing and re.fullmatch(r"[8£]\d", row.wing):
+                row.wing = "B" + row.wing[1]
     if letters < 0.6 * len(built):
         return
     for line, row in built:
-        if row.wing and re.fullmatch(r"[A-H]|W\d|WING.?\d+", row.wing):
+        if row.wing and re.fullmatch(r"[A-H]\d?|W\d|WING.?\d+", row.wing):
             continue
         for text in _reread(line, "wing", text=True):
             found = re.findall(r"(?<![A-Za-z])[A-H](?![A-Za-z])", text)
@@ -665,6 +851,17 @@ def _fit_grouping(built) -> None:
             row.ready_reckoner_valuation = max(readings, key=readings.count)
 
 
+def near_common_area(areas: list[str]) -> dict[str, list[str]]:
+    """Rare areas one digit away from a common one: likely misreadings."""
+    counts = Counter(a for a in areas if a)
+    common = [a for a, n in counts.items() if n >= 5]
+    if sum(counts[a] for a in common) < 0.7 * sum(counts.values()):
+        return {}
+    close = lambda a, b: len(a) == len(b) and sum(x != y for x, y in zip(a, b)) == 1
+    return {a: [c for c in common if close(a, c)]
+            for a, n in counts.items() if n <= 2 and any(close(a, c) for c in common)}
+
+
 def _fit_areas(built) -> None:
     areas = [row.carpet_area for _, row in built if row.carpet_area]
     two_decimals = sum(bool(re.fullmatch(r"\d+\.\d{2}", a)) for a in areas) >= 0.6 * len(areas)
@@ -676,3 +873,16 @@ def _fit_areas(built) -> None:
             readings = [t for t in _reread(line, "area") if re.fullmatch(r"\d{1,4}\.\d{1,2}", t)]
             if readings:
                 row.carpet_area = max(readings, key=readings.count)
+    suspects = near_common_area([row.carpet_area for _, row in built])
+    sizes = sorted(float(row.carpet_area) for _, row in built if row.carpet_area)
+    for line, row in built:
+        # An area ten times the others is a stray number, not a flat.
+        if sizes and row.carpet_area and float(row.carpet_area) > 10 * sizes[len(sizes) // 2]:
+            row.carpet_area = next((t for t in _reread(line, "area")
+                                    if re.fullmatch(r"\d{1,4}\.\d{1,2}", t)
+                                    and float(t) <= 10 * sizes[len(sizes) // 2]), None)
+    for line, row in built:
+        if row.carpet_area in suspects:
+            again = [t for t in _reread(line, "area") if t in suspects[row.carpet_area]]
+            if again:
+                row.carpet_area = max(again, key=again.count)
