@@ -145,6 +145,7 @@
   .project-row .name { font-weight: 600; }
   .project-row .meta { color: var(--muted); font-size: 11px; }
   .project-row button { padding: 4px 8px; font-size: 11px; }
+  .timeline-link { font-size: 11px; color: var(--accent); }
 
   /* Chat panel */
   .chat-panel { display: flex; flex-direction: column; height: calc(100vh - 100px); min-height: 420px; }
@@ -152,7 +153,7 @@
   .msg { max-width: 85%; margin-bottom: 14px; }
   .msg.user { margin-left: auto; }
   .bubble {
-    padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.5;
+    padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere;
     border: 1px solid var(--border); background: var(--muted-bg);
   }
   .msg.user .bubble { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
@@ -172,6 +173,7 @@
   }
   .citation .top { display: flex; justify-content: space-between; font-weight: 600; }
   .citation .bottom { color: var(--muted); margin-top: 2px; }
+  .sources summary { color: inherit; opacity: 0.8; }
   .qualifications { margin-top: 8px; font-size: 12px; }
   .qualifications li { margin-bottom: 3px; }
 
@@ -279,7 +281,10 @@ async function loadProjects() {
           <div class="name">${escapeHtml(p.project_name || p.project_id)}</div>
           <div class="meta">${escapeHtml(p.project_id)} · ${p.document_count} doc(s)</div>
         </div>
-        <button class="btn-ghost" onclick="selectCurrentProject('${escapeJs(p.project_id)}')">Use as current</button>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <a class="timeline-link" href="/projects/${encodeURIComponent(p.project_id)}/timeline">Timeline</a>
+          <button class="btn-ghost" onclick="selectCurrentProject('${escapeJs(p.project_id)}')">Use as current</button>
+        </div>
       `;
       el.appendChild(row);
 
@@ -298,6 +303,7 @@ async function loadProjects() {
     if ([...select.options].some(o => o.value === previousSelection)) {
       select.value = previousSelection;
     }
+    if (!select.value && data.projects.length === 1) select.value = data.projects[0].project_id;
     const rankChip = document.createElement("button");
     rankChip.textContent = "Highest total cost incurred across projects?";
     rankChip.onclick = () => setQuestion("Which project has the highest total cost incurred?");
@@ -337,6 +343,7 @@ async function uploadFile() {
   }
   const form = new FormData();
   form.append("file", fileInput.files[0]);
+  form.append("background", "true");
   const projectId = document.getElementById("projectId").value.trim();
   const projectName = document.getElementById("projectName").value.trim();
   const docTypeHint = document.getElementById("docTypeHint").value.trim();
@@ -345,21 +352,39 @@ async function uploadFile() {
   if (docTypeHint) form.append("document_type_hint", docTypeHint);
 
   btn.disabled = true;
-  statusEl.innerHTML = '<span class="spinner"></span>Processing… scanned PDFs can take a few minutes.';
+  statusEl.innerHTML = '<span class="spinner"></span>Uploading…';
 
   try {
     const res = await fetch(`${API}/form3`, { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok || data.status !== "succeeded") {
+    let data = await res.json();
+    const started = Date.now();
+    let misses = 0;
+    while (data.status === "running") {
+      const passed = Math.round((Date.now() - started) / 1000);
+      statusEl.innerHTML = `<span class="spinner"></span>${escapeHtml(data.progress || "Starting")} · ` +
+        `${Math.floor(passed / 60)} min ${passed % 60} s. A certificate takes a few minutes.`;
+      await new Promise(done => setTimeout(done, 2000));
+      try {
+        const id = data.job_id;
+        data = { job_id: id, ...(await (await fetch(`${API}/form3/jobs/${id}`)).json()) };
+        misses = 0;
+      } catch (e) {
+        if (++misses > 15) throw e;   // a short drop in the connection is not a failure
+      }
+    }
+    if (data.status !== "succeeded") {
       statusEl.innerHTML = `<span style="color:var(--error-text)">Failed: ${escapeHtml(data.error || JSON.stringify(data))}</span>`;
       return;
     }
     statusEl.innerHTML = `
-      Done — ${escapeHtml(data.filename)} (${data.page_count} pages, ${Math.round(data.total_time_ms)} ms).<br>
-      <a href="/documents/${data.document_id}/form3" target="_blank">View Form 3 report</a> ·
+      Done: ${escapeHtml(data.filename)} (${data.page_count} pages, ${Math.round(data.total_time_ms / 1000)} s).<br>
+      ${data.has_form3_analysis
+        ? `<a href="/documents/${data.document_id}/form3" target="_blank">View Form 3 report</a> ·`
+        : `<span style="color:var(--error-text)">The pages were read, but the data was not extracted: ${escapeHtml(data.analysis_error)}</span><br>`}
       <a href="/documents/${data.document_id}" target="_blank">View raw OCR/fields</a>
     `;
-    loadProjects();
+    await loadProjects();
+    if (data.project_id) selectCurrentProject(data.project_id);
   } catch (e) {
     statusEl.innerHTML = `<span style="color:var(--error-text)">Request failed: ${escapeHtml(String(e))}</span>`;
   } finally {
@@ -392,7 +417,7 @@ function renderCitations(citations) {
       </div>
     </div>
   `).join("");
-  return `<div class="citations">${rows}</div>`;
+  return `<details class="sources"><summary>Sources (${citations.length})</summary><div class="citations">${rows}</div></details>`;
 }
 
 function renderQualifications(qualifications) {
@@ -431,13 +456,13 @@ async function sendChat() {
     if (data.mode === "answerable") {
       addMessage("answerable", `
         <span class="mode-tag">Answerable</span><br>
-        ${escapeHtml(data.answer)}
+        <span style="white-space:pre-line">${escapeHtml(data.answer)}</span>
         ${renderCitations(data.citations)}
         ${renderQualifications(data.qualifications)}
       `);
     } else if (data.mode === "unreliable") {
       addMessage("unreliable", `
-        <span class="mode-tag">Unreliable</span><br>
+        <span class="mode-tag">${escapeHtml(data.label || "Unreliable")}</span><br>
         ${escapeHtml(data.message)}
         <div class="reason">${escapeHtml(data.reason)}</div>
       `);
@@ -456,7 +481,12 @@ async function sendChat() {
   }
 }
 
-loadProjects();
+// The timeline page links here with its project, and maybe a question.
+const asked = new URLSearchParams(location.search);
+loadProjects().then(() => {
+  if (asked.get("project")) selectCurrentProject(asked.get("project"));
+  if (asked.get("q")) setQuestion(asked.get("q"));
+});
 </script>
 
 </body>

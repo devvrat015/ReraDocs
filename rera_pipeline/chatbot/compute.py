@@ -67,6 +67,8 @@ def single_value(data: FieldData) -> ComputedAnswer | Unreliable:
     return ComputedAnswer(
         label=data.label, value=data.value or data.raw_text or "",
         basis="reported", citations=[data],
+        # e.g. a balance added up over several bank accounts
+        qualifications=re.findall(r"\((total of \d+ accounts)\)", data.raw_text or ""),
     )
 
 
@@ -207,7 +209,9 @@ def unit_lookup(unit_data, query) -> ComputedAnswer | Unreliable:
     """One cell of one annexure row — e.g. the balance on flat 203."""
     rows, _ = _select_rows(unit_data, query)
     wanted = _norm_unit(query.unit_number)
-    matches = [r for r in rows if _norm_unit(r.unit_number) == wanted]
+    # "T1-101" may be stored as flat 101 of tower T1.
+    matches = [r for r in rows if wanted in (
+        _norm_unit(r.unit_number), _norm_unit(f"{r.wing or ''}{r.unit_number or ''}"))]
 
     where = f"flat {query.unit_number}" + (f" in Wing {query.wing}" if query.wing else "")
     if not matches:

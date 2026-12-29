@@ -223,6 +223,8 @@ class Form3Analysis:
     ca_comments: Value = field(default_factory=Value)
 
     # --- meta ---
+    # Badly scanned pages that certificate values were read from.
+    unclear_pages: list[int] = field(default_factory=list)
     sections: list[Section] = field(default_factory=list)
     checks: list[Check] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)

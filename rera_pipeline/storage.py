@@ -166,6 +166,22 @@ def connect(db_path: Optional[Path] = None) -> Iterator[sqlite3.Connection]:
 
 # --- repository helpers --------------------------------------------------
 
+def link_project(conn: sqlite3.Connection, document_id: str, project_id: str, project_name: str) -> None:
+    """Name the document's project from its own text, unless the uploader did."""
+    conn.execute(
+        "UPDATE documents SET project_id=COALESCE(project_id, ?), project_name=COALESCE(project_name, ?) "
+        "WHERE id=?", (project_id, project_name, document_id))
+
+
+def clear_documents(conn: sqlite3.Connection) -> None:
+    """Forget every document (SINGLE_DOCUMENT mode only)."""
+    if not config.SINGLE_DOCUMENT:
+        raise RuntimeError("Refusing to clear documents outside SINGLE_DOCUMENT mode.")
+    for table in ("warnings", "fields", "form3_analyses", "pages", "model_calls", "runs", "documents"):
+        conn.execute(f"DELETE FROM {table}")
+    conn.commit()
+
+
 def upsert_document(conn: sqlite3.Connection, doc: dict[str, Any]) -> None:
     conn.execute(
         """

@@ -22,15 +22,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import instructor
 import litellm
+from pydantic import BaseModel
 
+from .. import claude_code
+from ..codex import CODEX_ISOLATION
 from .compute import ComputedAnswer
 from .schema import PhrasedAnswer
 
@@ -56,7 +61,7 @@ class LLMCallResult:
     """Everything needed both to show an answer and to log the call
     (DEV-28: provider/model/purpose/tokens/latency/cost/validation-status).
     """
-    phrased: PhrasedAnswer
+    phrased: BaseModel
     provider: str
     model: str
     input_tokens: int
@@ -66,13 +71,48 @@ class LLMCallResult:
     cost_usd: Optional[float]
 
 
+MONEY_FIELDS = {
+    "gross_withdrawable", "amount_withdrawn", "net_withdrawable",
+    "balance_cost_to_complete", "balance_receivables_sold", "estimated_unsold_proceeds",
+    "estimated_total_receivables", "deposit_amount", "bank_deposits", "bank_withdrawals",
+    "bank_closing_balance", "unsold_ready_reckoner_rate",
+}
+MONEY_UNIT_FIELDS = {"consideration", "received", "balance"}
+PERCENT_FIELDS = {"percent_completion", "deposit_rule_percent"}
+
+
+def rupees(value: str) -> str:
+    """'405680968' -> 'Rs. 40,56,80,968'. Anything not a plain number is kept."""
+    plain = value.replace(",", "").strip()
+    match = re.fullmatch(r"(-?)(\d+)(\.\d+)?", plain)
+    if not match:
+        return value
+    sign, whole, paise = match.groups()
+    head, tail = whole[:-3], whole[-3:]
+    head = re.sub(r"(?<=\d)(?=(\d\d)+$)", ",", head)
+    return f"₹{sign}{head + ',' if head else ''}{tail}{paise or ''}"
+
+
+def _shown(value: Optional[str], field_name: str) -> Optional[str]:
+    """A figure as it should be read out. `field_name` is a citation's."""
+    if value is None:
+        return None
+    head, _, last = field_name.rpartition(".")
+    if (field_name in MONEY_FIELDS or head.startswith("subtotal_") or head == "total_cost"
+            or (head.startswith(("sold_rows", "unsold_rows")) and last in MONEY_UNIT_FIELDS)):
+        return rupees(value)
+    if field_name in PERCENT_FIELDS and not value.endswith("%"):
+        return f"{value}%"
+    return value
+
+
 def _build_user_prompt(question: str, answer: ComputedAnswer) -> str:
     # Plain Python `None` must never leak into the prompt as the literal
     # text "None" — found live when a document's snapshot date genuinely
     # wasn't extracted and the model dutifully repeated "as of snapshot
     # None" back, because that's exactly what the prompt said.
     citations_text = "\n".join(
-        f"- {c.label} = {c.value} (project={c.project_name}, "
+        f"- {c.label} = {_shown(c.value, c.field_name)} (project={c.project_name}, "
         f"snapshot={c.snapshot_date or 'not stated in this document'}, "
         f"status={c.status}, "
         f"confidence={f'{c.confidence:.2f}' if c.confidence is not None else 'not scored'}, "
@@ -81,10 +121,11 @@ def _build_user_prompt(question: str, answer: ComputedAnswer) -> str:
     ) or "none"
     qualifications_text = "\n".join(f"- {q}" for q in answer.qualifications) or "none"
     unit = f" {answer.unit}" if answer.unit else ""
+    field_name = answer.citations[0].field_name if answer.citations else ""
     return (
         f"Question: {question}\n\n"
         f"Label: {answer.label}\n"
-        f"Value: {answer.value}{unit}\n"
+        f"Value: {_shown(answer.value, field_name)}{unit}\n"
         f"Basis: {answer.basis}\n\n"
         f"Citations:\n{citations_text}\n\n"
         f"Qualifications:\n{qualifications_text}"
@@ -97,34 +138,32 @@ def _provider_from_model(model: str) -> str:
     return model.split("/", 1)[0] if "/" in model else "openai"
 
 
-_codex_cli_schema_path: Optional[str] = None
+_schema_paths: dict[str, str] = {}
 
 
-def _get_codex_cli_schema_path() -> str:
-    """Write `PhrasedAnswer`'s JSON schema to disk once and reuse it —
-    `codex exec --output-schema` takes a file path, and the schema never
-    changes between calls.
-    """
-    global _codex_cli_schema_path
-    if _codex_cli_schema_path is None:
-        schema = PhrasedAnswer.model_json_schema()
+def _schema_path(response_model: type[BaseModel]) -> str:
+    """The response model's JSON schema on disk, written once: `codex exec
+    --output-schema` takes a file path."""
+    if response_model.__name__ not in _schema_paths:
+        schema = response_model.model_json_schema()
         schema["additionalProperties"] = False
-        fd, path = tempfile.mkstemp(suffix=".json", prefix="phrased_answer_schema_")
+        fd, path = tempfile.mkstemp(suffix=".json", prefix="chat_schema_")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(schema, f)
-        _codex_cli_schema_path = path
-    return _codex_cli_schema_path
+        _schema_paths[response_model.__name__] = path
+    return _schema_paths[response_model.__name__]
 
 
-def _phrase_via_codex_cli(question: str, answer: ComputedAnswer, model: str) -> LLMCallResult:
-    """Phrase `answer` via the locally installed Codex CLI's ChatGPT-account
+def _call_codex(system: str, user: str, response_model: type[BaseModel], model: str,
+                timeout: int = 80) -> LLMCallResult:
+    """Get a `response_model` via the locally installed Codex CLI's ChatGPT-account
     login instead of litellm, for when no billed API key is available.
     `model` is the full "codex-cli/<id>" string (kept as-is for logging);
     only the part after the prefix is passed to `codex exec -m`.
     """
     bare_model = model[len(CODEX_CLI_PREFIX):]
     prompt = (
-        f"{SYSTEM_PROMPT}\n\n{_build_user_prompt(question, answer)}\n\n"
+        f"{system}\n\n{user}\n\n"
         "Respond with only the JSON object matching the required schema."
     )
 
@@ -134,11 +173,10 @@ def _phrase_via_codex_cli(question: str, answer: ComputedAnswer, model: str) -> 
         start = time.monotonic()
         proc = subprocess.run(
             [
-                "codex", "exec",
-                "--sandbox", "read-only",
-                "-c", "approval_policy=never",
+                "codex", "exec", *CODEX_ISOLATION,
+                "-c", "model_reasoning_effort=low",
                 "-m", bare_model,
-                "--output-schema", _get_codex_cli_schema_path(),
+                "--output-schema", _schema_path(response_model),
                 "-o", out_path,
                 "--json",
                 "-",
@@ -147,17 +185,18 @@ def _phrase_via_codex_cli(question: str, answer: ComputedAnswer, model: str) -> 
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=120,
+            timeout=timeout,   # the shared link drops a request after about 100 s
+            cwd=tempfile.gettempdir(),
         )
         latency_ms = (time.monotonic() - start) * 1000
 
         if proc.returncode != 0:
             raise RuntimeError(
-                f"codex exec exited {proc.returncode}: {proc.stderr.strip()[-2000:]}"
+                f"codex exec exited {proc.returncode}: {(proc.stdout + proc.stderr).strip()[-2000:]}"
             )
 
         with open(out_path, "r", encoding="utf-8") as f:
-            phrased = PhrasedAnswer.model_validate_json(f.read())
+            phrased = response_model.model_validate_json(f.read())
 
         input_tokens = output_tokens = cached_tokens = 0
         for line in proc.stdout.splitlines():
@@ -188,15 +227,38 @@ def _phrase_via_codex_cli(question: str, answer: ComputedAnswer, model: str) -> 
     )
 
 
+def _call_claude(system: str, user: str, response_model: type[BaseModel], timeout: int) -> LLMCallResult:
+    """The same call through Claude Code, while Codex has no allowance left."""
+    schema = json.loads(Path(_schema_path(response_model)).read_text(encoding="utf-8"))
+    answer = claude_code.ask(user, schema, system, "low", timeout=timeout)
+    return LLMCallResult(
+        phrased=response_model.model_validate(answer.data), provider="claude-code",
+        model=f"claude-code/{claude_code.MODEL}", input_tokens=answer.input_tokens,
+        output_tokens=answer.output_tokens, cached_tokens=answer.cached_tokens,
+        latency_ms=answer.latency_ms, cost_usd=0.0)
+
+
 def phrase_answer(
     question: str, answer: ComputedAnswer, model: Optional[str] = None,
 ) -> LLMCallResult:
     """Call the LLM to phrase `answer` for `question`. Raises on failure —
     the caller (pipeline.py) decides how to turn that into a chat response.
     """
+    return call_llm(SYSTEM_PROMPT, _build_user_prompt(question, answer), PhrasedAnswer, model)
+
+
+def call_llm(system: str, user: str, response_model: type[BaseModel],
+             model: Optional[str] = None, timeout: int = 80) -> LLMCallResult:
+    """One LLM call that must return a `response_model`. Raises on failure."""
     model = model or DEFAULT_MODEL
     if model.startswith(CODEX_CLI_PREFIX):
-        return _phrase_via_codex_cli(question, answer, model)
+        if not claude_code.codex_is_out():
+            try:
+                return _call_codex(system, user, response_model, model, timeout)
+            except RuntimeError as exc:
+                if not claude_code.codex_limited(str(exc)) or not claude_code.available():
+                    raise
+        return _call_claude(system, user, response_model, timeout)
 
     client = instructor.from_litellm(litellm.completion)
 
@@ -204,10 +266,10 @@ def phrase_answer(
     phrased, completion = client.chat.completions.create_with_completion(
         model=model,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _build_user_prompt(question, answer)},
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
-        response_model=PhrasedAnswer,
+        response_model=response_model,
     )
     latency_ms = (time.monotonic() - start) * 1000
 

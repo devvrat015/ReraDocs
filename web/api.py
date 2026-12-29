@@ -22,6 +22,8 @@ import json
 import shutil
 import sqlite3
 import sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -32,7 +34,7 @@ from pydantic import BaseModel
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rera_pipeline import config, storage
-from rera_pipeline.chatbot import answer_question
+from rera_pipeline.chatbot import answer_question, timeline
 from rera_pipeline.form3.api_schema import rebuild_analysis, serialize_form3_analysis
 from rera_pipeline.ingestion import ManifestEntry, load_manifest
 from rera_pipeline.pipeline import run_pipeline
@@ -66,6 +68,54 @@ def _run_summary(run: sqlite3.Row) -> dict:
     }
 
 
+# --- one upload at a time ---------------------------------------------------
+# Reading a certificate takes minutes, longer than a shared link keeps a
+# request open. With `background` the upload returns at once and the page asks
+# for progress at /api/form3/jobs/{id}. Jobs live in this one process only.
+_jobs: dict[str, dict] = {}
+_reading = threading.Lock()
+
+
+def _process(dest: Path, manifest_entries: dict[str, ManifestEntry], progress=lambda message: None) -> tuple[dict, int]:
+    """(answer, HTTP status) for one saved PDF."""
+    with storage.connect() as conn:
+        result = run_pipeline(dest, manifest_entries, conn=conn, progress=progress)
+        if result.status != "succeeded":
+            return {"status": "failed", "error": result.error}, 422
+        document = storage.get_document(conn, result.document.id)
+        analysed = storage.get_form3_analysis(conn, result.run_id) is not None
+        problems = [w["message"] for w in storage.warnings_for_run(conn, result.run_id)
+                    if w["code"] == "form3_analysis_failed"]
+    return {
+        "status": "succeeded",
+        "document_id": result.document.id,
+        "run_id": result.run_id,
+        "filename": result.document.filename,
+        "page_count": result.document.page_count,
+        "total_time_ms": result.total_time_ms,
+        "project_id": document["project_id"],
+        "has_form3_analysis": analysed,
+        "analysis_error": None if analysed else (problems or ["This was not recognised as a Form 3."])[0],
+        "form3_url": f"/api/form3/{result.document.id}",
+    }, 201
+
+
+def _run_job(job: dict, dest: Path, manifest_entries: dict[str, ManifestEntry]) -> None:
+    try:
+        answer, _ = _process(dest, manifest_entries, lambda message: job.update(progress=message))
+        job.update(answer)
+    except Exception as exc:
+        job.update(status="failed", error=str(exc))
+    finally:
+        _reading.release()
+
+
+@router.get("/form3/jobs/{job_id}")
+def get_job(job_id: str):
+    job = _jobs.get(job_id)
+    return dict(job) if job else _error("No such upload; the server may have restarted.")
+
+
 # --- POST /api/form3 -------------------------------------------------------
 
 @router.post("/form3")
@@ -75,6 +125,7 @@ def upload_form3(
     project_id: Optional[str] = Form(None),
     project_name: Optional[str] = Form(None),
     document_type_hint: Optional[str] = Form(None),
+    background: bool = Form(False),
 ):
     """Upload and process one Form 3 (or any supported) PDF.
 
@@ -86,42 +137,56 @@ def upload_form3(
         upload — build one ManifestEntry directly from form fields
         instead of requiring a whole manifest.json per call.
 
-    Runs synchronously (this pipeline has no job queue) and returns the
-    full result once processing finishes — large documents can take
-    several minutes; see evaluation/report.md for measured timings.
+      - background (optional): return at once with a `job_id`.
+
+    Otherwise the full result is returned once processing finishes, which
+    takes minutes. One document is read at a time.
     """
     if not file or not file.filename:
         return _error("No 'file' part in the upload.", 400)
 
-    dest = config.UPLOADS_DIR / file.filename
+    if not _reading.acquire(blocking=False):
+        return _error("Another document is being read. Try again when it is done.", 409)
+    handed_over = False
+    try:
+        dest, manifest_entries = _receive(file, manifest, project_id, project_name, document_type_hint)
+        if background:
+            job = {"job_id": uuid.uuid4().hex, "status": "running", "progress": "Starting"}
+            _jobs.clear()   # only the current upload matters
+            _jobs[job["job_id"]] = job
+            threading.Thread(target=_run_job, args=(job, dest, manifest_entries), daemon=True).start()
+            handed_over = True
+            return JSONResponse({"status": "running", "job_id": job["job_id"]}, status_code=202)
+        answer, status = _process(dest, manifest_entries)
+        return JSONResponse(answer, status_code=status)
+    finally:
+        if not handed_over:
+            _reading.release()
+
+
+def _receive(file, manifest, project_id, project_name, document_type_hint) -> tuple[Path, dict[str, ManifestEntry]]:
+    """Save the upload and what the caller says about it."""
+    if config.SINGLE_DOCUMENT:
+        with storage.connect() as conn:
+            storage.clear_documents(conn)
+        for old in config.UPLOADS_DIR.iterdir():
+            if old.is_file():
+                old.unlink()
+    dest = config.UPLOADS_DIR / Path(file.filename).name
     _save_upload(file, dest)
 
     manifest_entries: dict[str, ManifestEntry] = {}
     if manifest and manifest.filename:
-        manifest_path = config.UPLOADS_DIR / manifest.filename
+        manifest_path = config.UPLOADS_DIR / Path(manifest.filename).name
         _save_upload(manifest, manifest_path)
         manifest_entries = load_manifest(manifest_path)
-    elif project_id or project_name:
-        manifest_entries = {file.filename: ManifestEntry(
-            filename=file.filename, project_id=project_id,
-            project_name=project_name, document_type_hint=document_type_hint,
+    else:
+        # What this route takes is a Form 3 unless its own text says otherwise.
+        manifest_entries = {dest.name: ManifestEntry(
+            filename=dest.name, project_id=project_id, project_name=project_name,
+            document_type_hint=document_type_hint or "form_3",
         )}
-
-    with storage.connect() as conn:
-        result = run_pipeline(dest, manifest_entries, conn=conn)
-
-    if result.status != "succeeded":
-        return JSONResponse({"status": "failed", "error": result.error}, status_code=422)
-
-    return JSONResponse({
-        "status": "succeeded",
-        "document_id": result.document.id,
-        "run_id": result.run_id,
-        "filename": result.document.filename,
-        "page_count": result.document.page_count,
-        "total_time_ms": result.total_time_ms,
-        "form3_url": f"/api/form3/{result.document.id}",
-    }, status_code=201)
+    return dest, manifest_entries
 
 
 # --- GET /api/projects -------------------------------------------------------
@@ -162,6 +227,18 @@ def project_snapshots(project_id: str):
                     **_run_summary(run),
                 })
     return {"project_id": project_id, "snapshots": snapshots}
+
+
+# --- GET /api/projects/{project_id}/timeline --------------------------------
+
+@router.get("/projects/{project_id}/timeline")
+def project_timeline(project_id: str):
+    """The project's Form 3s by date, with the change from one to the next."""
+    with storage.connect() as conn:
+        built = timeline.build(conn, project_id)
+    if built is None:
+        return _error(f"No documents found for project_id '{project_id}'.")
+    return timeline.serialize(built)
 
 
 # --- GET /api/form3/{document_id} -------------------------------------------

@@ -6,6 +6,7 @@ needed per page and hands back a rendered image when it is.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -60,6 +61,14 @@ def _is_scan(page: pymupdf.Page) -> bool:
     return pictured >= 0.8 * page_area
 
 
+def _is_scrambled(text: str) -> bool:
+    """True when the page looks right but its built-in text is gibberish, as
+    happens with a wrongly encoded font. Such a page is read by OCR."""
+    marks = re.sub(r"\s", "", text)
+    plain = len(re.findall(r"[A-Za-z0-9\u0900-\u097f,.]", marks))
+    return plain < config.NATIVE_TEXT_MIN_PLAIN_SHARE * len(marks)
+
+
 def probe_page(doc: pymupdf.Document, page_number: int) -> PageProbeResult:
     """Inspect one physical page (1-based) without OCR."""
     page = doc[page_number - 1]
@@ -76,7 +85,8 @@ def probe_page(doc: pymupdf.Document, page_number: int) -> PageProbeResult:
         height=pix.height,
         native_text=native_text,
         native_char_count=native_char_count,
-        is_native_usable=native_char_count >= config.NATIVE_TEXT_MIN_CHARS and not _is_scan(page),
+        is_native_usable=native_char_count >= config.NATIVE_TEXT_MIN_CHARS
+                         and not _is_scan(page) and not _is_scrambled(native_text),
         is_blank=is_blank,
         ink_ratio=ink_ratio,
         rotation=page.rotation,
@@ -89,6 +99,23 @@ def render_page_image(doc: pymupdf.Document, page_number: int, dpi: Optional[int
     pix = page.get_pixmap(dpi=dpi or _render_dpi(page))
     mode = "RGB" if pix.n >= 3 else "L"
     return Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+
+
+def render_scan(doc: pymupdf.Document, page_number: int) -> Image.Image:
+    """A scanned page for OCR, at the configured DPI.
+
+    A coarse scan (72 to 150 DPI is common) is taken at its own resolution and
+    enlarged smoothly; rendering it straight to 300 DPI breaks up its digits."""
+    page = doc[page_number - 1]
+    dpi = _render_dpi(page)
+    widths = [image["width"] / (pymupdf.Rect(image["bbox"]).width or 1) * 72 for image in page.get_image_info()
+              if pymupdf.Rect(image["bbox"]).get_area() >= 0.8 * page.rect.get_area()]
+    own = round(max(widths)) if widths else dpi
+    if own >= 0.75 * dpi:
+        return render_page_image(doc, page_number)
+    small = render_page_image(doc, page_number, max(own, 60))
+    scale = dpi / max(own, 60)
+    return small.resize((round(small.width * scale), round(small.height * scale)), Image.LANCZOS)
 
 
 def native_words(doc: pymupdf.Document, page_number: int) -> list[Word]:

@@ -61,6 +61,7 @@ def run_checks(analysis: Form3Analysis) -> list[Check]:
     checks.append(_check_completion_ratio(analysis))
     checks.append(_check_receivables_against_reconciliation(analysis))
     checks.append(_check_total_receivables(analysis))
+    checks.append(_check_bank_balance(analysis))
     checks.append(_check_unit_rows_internally(analysis))
     for basis in ("estimated", "incurred"):
         checks.append(_check_cost_items(analysis, basis, "land"))
@@ -97,12 +98,12 @@ def _check_cost_sum(analysis: Form3Analysis, basis: str) -> Check:
                f"{expected} (difference {delta}). {CAUSE_NOTE}")
     check = Check(
         rule=rule, description=description,
-        # Under a rupee is paise rounding: forms print whole-rupee sub-totals
-        # under a total that carries paise.
-        status="passed" if abs(delta) < 1 else "failed",
+        # Up to two rupees is rounding: the sub-totals and the total are each
+        # rounded on their own.
+        status="passed" if abs(delta) <= 2 else "failed",
         expected=str(expected), observed=str(total_dec), delta=str(delta),
         message=("Reconciles exactly." if delta == 0 else
-                 "Reconciles to the rupee." if abs(delta) < 1 else message),
+                 "Reconciles, allowing for rounding." if abs(delta) <= 2 else message),
     )
     return _flag_if_failed(check, message, land, development, total)
 
@@ -274,10 +275,31 @@ def _check_total_receivables(analysis: Form3Analysis) -> Check:
     return _flag_if_failed(check, message, sold, unsold, total)
 
 
+def _check_bank_balance(analysis: Form3Analysis) -> Optional[Check]:
+    if len(analysis.bank_accounts) != 1:
+        return None
+    values = analysis.bank_deposits, analysis.bank_withdrawals, analysis.bank_closing_balance
+    deposits, withdrawals, closing = map(_value_dec, values)
+    if None in (deposits, withdrawals, closing):
+        return None
+    expected = (_dec(analysis.bank_accounts[0].get("opening")) or Decimal(0)) + deposits - withdrawals
+    delta = closing - expected
+    message = (f"The closing balance reads {closing}, but opening + deposits - withdrawals gives {expected} "
+               f"(difference {delta}). {CAUSE_NOTE}")
+    ok = abs(delta) <= 2
+    check = Check(rule="bank_account_adds_up", status="passed" if ok else "failed",
+                  description="Bank account: opening + deposits - withdrawals = closing balance",
+                  expected=str(expected), observed=str(closing), delta=str(delta),
+                  message="Adds up." if ok else message)
+    return _flag_if_failed(check, message, *values)
+
+
 def _check_cost_items(analysis: Form3Analysis, basis: str, group: str) -> Check:
     """The items of a cost table should add up to the sub-total under them."""
     rule = f"{group}_items_equal_subtotal_{basis}"
     description = f"Items of {group} cost add up to their sub-total ({basis})"
+    # An earlier check may have marked a figure doubtful; it still has to add up here.
+    _value_dec = lambda value: _dec(value.amount)
     lines = {line.key: getattr(line, basis) for line in analysis.cost_lines}
     subtotal = getattr(getattr(analysis, f"subtotal_{group}"), basis)
     keys = list(LAND_KEYS if group == "land" else DEVELOPMENT_KEYS)
@@ -383,7 +405,7 @@ def _mark_rows(rows: list[UnitRow], sold: bool) -> None:
     for row in rows:
         if row.granularity != "unit":
             continue
-        reasons = []
+        reasons = ["the OCR readings disagree on a figure"] if row.raw_cells[-1:] == ["?"] else []
         if row.unit_number and len(rows) > 10:
             if shapes[_shape_of(row.unit_number)] < rare:
                 reasons.append("flat number looks different from the others")

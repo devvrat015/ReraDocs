@@ -11,6 +11,7 @@ PyPI packages, reachable because pip only needs pypi.org/files.pythonhosted.org.
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -342,6 +343,77 @@ def ocr_image(img: Image.Image) -> OcrResult:
         words=words,
         processing_ms=(time.perf_counter() - t0) * 1000,
     )
+
+
+def ocr_upright(img: Image.Image) -> tuple[OcrResult, int]:
+    """(reading, degrees the page was turned for it: 0 or 180).
+
+    A page that reads badly may have been scanned upside down, so it is read
+    that way too. Tesseract's own orientation detector is not used: it gets
+    pages full of figures wrong. Sideways scans are not handled."""
+    result = ocr_image(img)
+    if result.mean_confidence < config.TURN_CHECK_THRESHOLD:
+        turned = ocr_image(img.rotate(180))
+        if turned.words and turned.mean_confidence > result.mean_confidence + 5:
+            return turned, 180
+    return result, 0
+
+
+def read_page(img: Image.Image) -> tuple[list[str], float, int]:
+    """(readings of the page, confidence, degrees it was turned: 0 or 180).
+
+    Every reading is the whole page's text. No single way of preparing a scan
+    reads every digit: each gets some right that the others miss, so the page
+    is read several ways and whoever maps the text sees them all."""
+    cleaned = _cleaned(img)
+    text, confidence = _read_block(cleaned[0])
+    turn = 0
+    if confidence < config.TURN_CHECK_THRESHOLD:
+        other = _cleaned(img.rotate(180))
+        turned = _read_block(other[0])
+        if turned[1] > confidence + 5:
+            cleaned, (text, confidence), turn = other, turned, 180
+    readings = [text] + [_read_block(page)[0] for page in cleaned[1:]]
+    if confidence < config.MARATHI_CHECK_THRESHOLD and "mar" in config.OCR_LANGUAGE and _in_marathi(cleaned[3]):
+        api = _get_api()
+        api.SetImage(Image.fromarray(cleaned[0]))
+        # A page in Marathi reads far better this way, so it comes first.
+        readings.insert(0, api.GetUTF8Text() or "")
+        confidence = max(confidence, api.MeanTextConf())
+    return [reading.strip() for reading in readings if reading.strip()], float(confidence), turn
+
+
+def _in_marathi(small: np.ndarray) -> bool:
+    """Whether a page is in Marathi, judged by its middle part. An English page
+    read as Marathi gives some Devanagari letters too, but not mostly."""
+    height = small.shape[0]
+    api = _get_api()
+    api.SetImage(Image.fromarray(small[height // 3: 2 * height // 3]))
+    text = api.GetUTF8Text() or ""
+    marathi = len(re.findall(r"[\u0900-\u097f]", text))
+    return marathi > len(re.findall(r"[A-Za-z]", text))
+
+
+def _cleaned(img: Image.Image) -> list[np.ndarray]:
+    """The page without its table rules, prepared in four ways."""
+    gray, binarized = _page_arrays(img)
+    clean = gray.copy()
+    clean[_rule_mask(binarized) > 0] = 255
+    # Long rules only: the usual mask can take the edge off digits touching a rule.
+    ink = cv2.bitwise_not(binarized)
+    long_rules = (cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, 90), np.uint8))
+                  | cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((90, 1), np.uint8)))
+    spared = gray.copy()
+    spared[long_rules > 0] = 255
+    smaller = [cv2.resize(clean, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) for scale in (0.7, 0.5)]
+    return [cv2.GaussianBlur(clean, (0, 0), 1.5), cv2.GaussianBlur(spared, (0, 0), 1.5), *smaller]
+
+
+def _read_block(page: np.ndarray) -> tuple[str, float]:
+    """English only: with `mar` loaded, table digits come back as Devanagari."""
+    api = _get_cell_api()
+    api.SetImage(Image.fromarray(page))
+    return api.GetUTF8Text() or "", float(api.MeanTextConf())
 
 
 def _extract_words(api: "tesserocr.PyTessBaseAPI") -> list[Word]:

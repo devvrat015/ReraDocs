@@ -219,6 +219,7 @@ def rebuild_analysis(stored: dict[str, Any]) -> Form3Analysis:
         sections=[Section(**s) for s in stored.get("sections", [])],
         checks=[Check(**c) for c in stored.get("checks", [])],
         warnings=stored.get("warnings", []),
+        unclear_pages=stored.get("unclear_pages", []),
     )
     for name in VALUE_FIELDS:
         if name in stored:
@@ -267,4 +268,5 @@ def serialize_form3_analysis(
     out["sections"] = [serialize_section(s) for s in analysis.sections]
     out["checks"] = [serialize_check(c) for c in analysis.checks]
     out["warnings"] = analysis.warnings
+    out["unclear_pages"] = analysis.unclear_pages
     return out

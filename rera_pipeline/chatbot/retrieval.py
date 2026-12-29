@@ -114,6 +114,11 @@ COMPARISON_WORDS = re.compile(
 # Phrase -> UnitRow attribute. Longer phrases first (insertion order is
 # the match order), same as FIELD_SYNONYMS.
 UNIT_FIELD_SYNONYMS: dict[str, str] = {
+    # Money still to come is the balance, although these say "received".
+    "yet to be received": "balance", "still to be received": "balance",
+    "to be received": "balance", "yet to be collected": "balance",
+    "still to be collected": "balance", "to be collected": "balance",
+
     "unit consideration": "consideration",
     "agreement value": "consideration", "agreement price": "consideration",
     "sale consideration": "consideration", "sale price": "consideration",
@@ -139,10 +144,11 @@ UNIT_FIELD_LABELS = {
     "carpet_area": "Carpet Area (Sq.Mtr.)",
 }
 
-# "flat 203", "unit no. 1105", "shop #7" -- the trailing letter covers
+# "flat 203", "unit no. 1105", "shop #7", "flat A-708", "flat T1-101" -- an
+# optional tower or wing part before a dash, and the trailing letter covers
 # suffixed numbers like "203A" seen in some annexures.
 UNIT_ID_RE = re.compile(
-    r"\b(?:flat|unit|shop|apartment)\s*(?:nos?\.?|number|#)?\s*((?:[A-Za-z]-?)?[0-9]{1,5}[A-Za-z]?)\b",
+    r"\b(?:flat|unit|shop|apartment)\s*(?:nos?\.?|number|#)?\s*((?:[A-Za-z0-9]{1,4}[-/])?[A-Za-z]{0,4}[0-9]{1,5}[A-Za-z]?)\b",
     re.IGNORECASE,
 )
 # "wing 1", "wing-01", "WING-01" all mean the same wing.
@@ -158,6 +164,12 @@ UNIT_SCOPE_WORDS = re.compile(
 )
 UNSOLD_WORDS = re.compile(r"\bunsold\b", re.IGNORECASE)
 
+# "How much ... from buyers/flats" asks for the total without saying so. Only
+# for several units: "the balance on the flat" names no flat to add up.
+HOW_MUCH_OF_ALL = re.compile(
+    r"^(?=.*\bhow much\b)(?=.*\b(units|flats|shops|apartments|buyers)\b)",
+    re.IGNORECASE | re.DOTALL,
+)
 SUM_WORDS = re.compile(r"\b(total|sum|combined|aggregate|altogether|overall)\b", re.IGNORECASE)
 COUNT_WORDS = re.compile(r"\b(how many|number of|count of|count)\b", re.IGNORECASE)
 AVERAGE_WORDS = re.compile(r"\b(average|mean|typical)\b", re.IGNORECASE)
@@ -243,7 +255,7 @@ def match_unit_query(question: str) -> Optional[UnitQuery]:
             label=f"Average {UNIT_FIELD_LABELS[attr]} across {sold_label} units{where}",
             field=attr, wing=wing, aggregate="average", scope=scope,
         )
-    if SUM_WORDS.search(lowered):
+    if SUM_WORDS.search(lowered) or HOW_MUCH_OF_ALL.search(lowered):
         return UnitQuery(
             kind="aggregate",
             label=f"Total {UNIT_FIELD_LABELS[attr]} across {sold_label} units{where}",
@@ -319,6 +331,15 @@ GENERIC_COST_PHRASES = {
 COST_CATEGORY_WORDS = re.compile(r"\b(land|development|construction)\b", re.IGNORECASE)
 
 
+PERCENT_WORDS = re.compile(r"%|\b(percent|percentage|proportion)\b", re.IGNORECASE)
+COST_SPENT_WORDS = re.compile(r"\b(cost|incurred|spent)\b", re.IGNORECASE)
+# A share of something else: a part of the cost, or a share of other money.
+OTHER_SHARE_WORDS = re.compile(
+    r"\b(land|development|construction|withdr\w*|collect\w*|receiv\w*|deposit\w*|sold|unsold)\b",
+    re.IGNORECASE,
+)
+
+
 def match_all_fields(question: str) -> list[FieldMatch]:
     """Every distinct field this question names, not just the first.
 
@@ -340,6 +361,10 @@ def match_all_fields(question: str) -> list[FieldMatch]:
       also present — see GENERIC_COST_PHRASES above.
     """
     lowered = question.lower()
+    if (PERCENT_WORDS.search(lowered) and COST_SPENT_WORDS.search(lowered)
+            and not OTHER_SHARE_WORDS.search(lowered)):
+        path = "percent_completion"
+        return [FieldMatch(path=path, label=FIELD_LABELS.get(path, path))]
     matches: list[FieldMatch] = []
     seen: set[tuple[str, Optional[str]]] = set()
     for phrase, path in FIELD_SYNONYMS.items():

@@ -46,6 +46,7 @@ class AnswerableResponse(BaseModel):
 
 class UnreliableResponse(BaseModel):
     mode: Literal["unreliable"] = "unreliable"
+    label: str = "Unreliable"       # what the reader is shown: why there is no answer
     message: str = "I don't know this reliably from the available Form 3 data."
     reason: str
 

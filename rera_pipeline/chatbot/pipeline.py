@@ -1,4 +1,11 @@
-"""Orchestrates the three chatbot stages into one `ChatResponse` (DEV-28).
+"""Turns a question into one `ChatResponse` (DEV-28).
+
+A question about one project goes to document_answer.py, or to history_answer.py
+if several of its Form 3s are saved: the LLM picks the saved facts that answer
+it, our code fills in and checks every figure.
+
+A question across projects ("which project has the highest ...") still runs in
+three stages:
 
     Stage 1 (retrieval.py)  -- scope + fetch, no LLM
     Stage 2 (compute.py)    -- arithmetic + reliability gate, no LLM
@@ -12,15 +19,18 @@ validation-status) regardless of whether it succeeds.
 from __future__ import annotations
 
 import datetime
+import re
 import sqlite3
+import subprocess
 from typing import Optional
 
 from .. import storage
-from . import compute, respond
+from . import compute, document_answer, history_answer, respond, timeline
 from .compute import ComputedAnswer, Unreliable
 from .retrieval import (
     FieldData, FieldMatch, ProjectMatch, fetch_field_for_project,
-    fetch_units_for_project, retrieve,
+    fetch_units_for_project, is_comparison_question,
+    match_projects, project_by_id, retrieve,
 )
 from .schema import AnswerableResponse, ChatResponse, FieldCitation, OutOfScopeResponse, UnreliableResponse
 
@@ -74,11 +84,81 @@ def _log_call(
     conn.commit()
 
 
+def _one_project(question: str, conn: sqlite3.Connection, project_id: Optional[str]) -> Optional[ProjectMatch]:
+    """The project a question is about; None if it spans several or names none."""
+    named = match_projects(question, conn)
+    if len(named) > 1 or (not named and is_comparison_question(question)
+                          and re.search(r"\bprojects?\b", question, re.I)
+                          and len(storage.list_projects(conn)) > 1):
+        return None
+    return named[0] if named else project_by_id(conn, project_id) if project_id else None
+
+
+def _answer_about(project: ProjectMatch, question: str, conn: sqlite3.Connection,
+                  model: Optional[str]) -> ChatResponse:
+    history = timeline.build(conn, project.project_id)
+    if not history or not history.snapshots:
+        return UnreliableResponse(reason=f"No Form 3 analysis is available for {project.project_name}.")
+    forms = {snapshot.number: snapshot for snapshot in history.snapshots}
+    several = len(forms) > 1
+
+    def call(prompt: str) -> respond.LLMCallResult:
+        try:
+            made = respond.call_llm("", prompt, history_answer.HistoryAnswer if several
+                                    else document_answer.DocumentAnswer, model, timeout=80)
+        except Exception:
+            _log_call(conn, purpose="chat_answer", provider="unknown", model=model or respond.DEFAULT_MODEL,
+                      question=question, validation_status="error")
+            raise
+        _log_call(conn, purpose="chat_answer", provider=made.provider, model=made.model, question=question,
+                  validation_status="ok", input_tokens=made.input_tokens, output_tokens=made.output_tokens,
+                  cached_tokens=made.cached_tokens, latency_ms=made.latency_ms, cost_usd=made.cost_usd)
+        return made
+
+    try:
+        if several:
+            status, filled, _ = history_answer.ask(question, history, call)
+        else:
+            status, filled, _ = document_answer.ask(question, history.snapshots[0].analysis, call)
+    except document_answer.BadAnswer as exc:
+        return UnreliableResponse(reason=f"The answer did not match the saved data, so it is not shown ({exc}).")
+    except subprocess.TimeoutExpired:
+        return UnreliableResponse(label="Try again", message="The answer took too long.", reason="Please ask again in a moment.")
+    except Exception as exc:
+        if "usage limit" in str(exc):
+            return UnreliableResponse(label="Try again", message="The chatbot cannot answer right now.",
+                                      reason=("The ChatGPT and Claude plans it uses have both reached their limit."
+                                              if "Claude plan" in str(exc) else
+                                              "The ChatGPT plan it uses has reached its limit.") + " Try again later.")
+        return UnreliableResponse(label="Try again", message="The answer could not be generated.", reason=str(exc)[-300:])
+
+    if status == "not_form3":
+        return OutOfScopeResponse(reason=filled.text)
+    if status == "not_stated":
+        return UnreliableResponse(label="Not available", message=(
+            "There is no Form 3 for that date, or it is blank in the form or could not be read." if several
+            else "This is blank in this Form 3, or could not be read."), reason=filled.text)
+
+    def source(fact: document_answer.Fact) -> Optional[timeline.Snapshot]:
+        """The form a fact is from; a sum over several forms has none."""
+        return forms.get(int(fact.id.rpartition("@")[2])) if "@" in fact.id else None if several else forms[1]
+
+    return AnswerableResponse(
+        answer=filled.text, qualifications=filled.doubts,
+        citations=[FieldCitation(
+            field_name=fact.id, label=fact.label, value=fact.shown, status=fact.status,
+            confidence=fact.confidence, source_page=fact.page if source(fact) else None,
+            document_id=source(fact).document_id if source(fact) else "",
+            project_id=project.project_id, project_name=project.project_name,
+            snapshot_date=source(fact).when if source(fact) else None,
+            basis="calculated" if fact.calculated else "reported") for fact in filled.used])
+
+
 def answer_question(
     question: str, conn: sqlite3.Connection, model: Optional[str] = None,
     project_id: Optional[str] = None,
 ) -> ChatResponse:
-    """Run all three stages for one question. Never raises for an LLM
+    """Answer one question. Never raises for an LLM
     failure — that becomes an UnreliableResponse, same as any other
     reliability-gate failure, just caught one stage later.
 
@@ -86,6 +166,10 @@ def answer_question(
     as a fallback default when the question itself names no project —
     see `retrieval.retrieve`.
     """
+    project = _one_project(question, conn, project_id)
+    if project is not None:
+        return _answer_about(project, question, conn, model)
+
     result = retrieve(question, conn, default_project_id=project_id)
     if not result.in_scope:
         if result.multi_field_labels:

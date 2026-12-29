@@ -47,6 +47,19 @@ DB_PATH = DATA_ROOT / "rera.db"
 for _d in (DATA_ROOT, UPLOADS_DIR, RENDERS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
+# On a shared test site: keep only the document uploaded last. Honoured only
+# with a data folder of its own, so it can never clear the main one.
+SINGLE_DOCUMENT = os.environ.get("SINGLE_DOCUMENT") == "1"
+if SINGLE_DOCUMENT and DATA_ROOT.resolve() == (PROJECT_ROOT / "data").resolve():
+    raise RuntimeError("SINGLE_DOCUMENT deletes earlier uploads: set RERA_DATA_ROOT to a separate folder.")
+
+# "llm" reads Form 3 with the LLM; "rules" uses the older layout rules.
+FORM3_EXTRACTOR = os.environ.get("FORM3_EXTRACTOR", "llm")
+
+# Pages are read side by side, each on one core.
+OCR_WORKERS = int(os.environ.get("OCR_WORKERS", max(1, min(6, (os.cpu_count() or 2) // 2))))
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
 # --- OCR engine ----------------------------------------------------------
 # tesserocr on Windows ships a statically-linked Tesseract engine but no
 # trained language data. "eng.traineddata"/"osd.traineddata" are obtained
@@ -95,9 +108,19 @@ BLANK_PAGE_INK_RATIO_THRESHOLD = 0.0015
 # to OCR. All six real development PDFs are 100% image-based (0 native
 # characters), so in practice this dataset is OCR-first.
 NATIVE_TEXT_MIN_CHARS = 20
+# Share of letters, digits, commas and points in a page's built-in text. Normal
+# pages have over 0.9; one whose font is wrongly encoded had under 0.4.
+NATIVE_TEXT_MIN_PLAIN_SHARE = 0.7
 
 # Mean Tesseract confidence (0-100) below which a page is flagged as a
 # low-confidence / review-required page. This is a triage signal, not a
 # measured accuracy threshold (DEV-4 explicitly warns against treating OCR
 # confidence as probability of correctness).
 LOW_CONFIDENCE_THRESHOLD = 55
+# Below this a page's text is hardly usable: its picture goes to the LLM instead.
+UNREADABLE_THRESHOLD = 40
+# Below this a page may have been scanned upside down, and is read that way
+# too. The upside-down pages seen so far read at 29 to 36.
+TURN_CHECK_THRESHOLD = 45
+# Below this a page is also read with the Marathi data loaded.
+MARATHI_CHECK_THRESHOLD = 60

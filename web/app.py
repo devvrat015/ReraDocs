@@ -14,23 +14,52 @@ freeze every other request on the server for the full OCR duration.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import os
+import secrets
 import shutil
 import sys
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rera_pipeline import config, storage
+from rera_pipeline.chatbot import timeline
 from rera_pipeline.ingestion import load_manifest
 from rera_pipeline.pipeline import run_pipeline
 
 app = FastAPI(title="RERA OCR PoC")
 storage.init_db()
+
+# Set APP_PASSWORD on any machine others can reach: every page and API call
+# then asks for it (browser sign-in box, any user name). Unset, as on a
+# developer's own machine, nothing is asked.
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+
+
+@app.middleware("http")
+async def require_password(request: Request, call_next):
+    if not APP_PASSWORD or request.url.path == "/health":
+        return await call_next(request)
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            given = base64.b64decode(encoded).decode("utf-8").partition(":")[2]
+        except (binascii.Error, UnicodeDecodeError):
+            given = ""
+        if secrets.compare_digest(given.encode("utf-8"), APP_PASSWORD.encode("utf-8")):
+            return await call_next(request)
+    return Response(
+        "Password needed.", status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="Form 3"'},
+    )
+
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 
@@ -47,6 +76,8 @@ def _save_upload(upload: UploadFile, dest: Path) -> None:
 
 @app.get("/")
 def index(request: Request):
+    if config.SINGLE_DOCUMENT:
+        return RedirectResponse(url="/studio", status_code=303)
     with storage.connect() as conn:
         documents = storage.list_documents(conn)
         rows = []
@@ -65,12 +96,15 @@ def upload(
     if not pdf_file or not pdf_file.filename:
         return RedirectResponse(url="/", status_code=303)
 
-    dest = config.UPLOADS_DIR / pdf_file.filename
+    if config.SINGLE_DOCUMENT:   # the shared test site has one upload page
+        return RedirectResponse(url="/studio", status_code=303)
+
+    dest = config.UPLOADS_DIR / Path(pdf_file.filename).name
     _save_upload(pdf_file, dest)
 
     manifest_entries = {}
     if manifest_file and manifest_file.filename:
-        manifest_path = config.UPLOADS_DIR / manifest_file.filename
+        manifest_path = config.UPLOADS_DIR / Path(manifest_file.filename).name
         _save_upload(manifest_file, manifest_path)
         manifest_entries = load_manifest(manifest_path)
 
@@ -108,7 +142,6 @@ def document_detail(request: Request, document_id: str):
 
 @app.get("/documents/{document_id}/form3")
 def form3_report(request: Request, document_id: str):
-    import json
     with storage.connect() as conn:
         doc = storage.get_document(conn, document_id)
         if doc is None:
@@ -116,9 +149,8 @@ def form3_report(request: Request, document_id: str):
                 request, "error.html", {"error": "Document not found", "filename": document_id},
                 status_code=404,
             )
-        run = storage.latest_run(conn, document_id)
-        record = storage.get_form3_analysis(conn, run["id"]) if run else None
-    if record is None:
+        analysis = timeline.latest_analysis(conn, document_id)
+    if analysis is None:
         return templates.TemplateResponse(
             request, "error.html", {
                 "filename": doc["filename"],
@@ -126,7 +158,6 @@ def form3_report(request: Request, document_id: str):
                          "or the analyser did not complete — check the document's warnings.",
             }, status_code=404,
         )
-    analysis = json.loads(record["analysis_json"])
     return templates.TemplateResponse(request, "form3.html", {
         "doc": doc, "a": analysis, "cov": _coverage(analysis),
     })
@@ -140,8 +171,21 @@ def _coverage(analysis: dict) -> dict:
         analysis["gross_withdrawable"], analysis["amount_withdrawn"],
         analysis["net_withdrawable"], analysis["ca_firm"], analysis["ca_membership_no"],
     ]
-    found = sum(1 for v in headline if v.get("status") == "found")
+    # A value marked for checking was still found.
+    found = sum(1 for v in headline if v.get("status") in ("found", "ambiguous"))
     return {"found": found, "total": len(headline)}
+
+
+@app.get("/projects/{project_id}/timeline")
+def project_timeline(request: Request, project_id: str):
+    with storage.connect() as conn:
+        built = timeline.build(conn, project_id)
+    if built is None:
+        return templates.TemplateResponse(
+            request, "error.html", {"error": "No documents for this project", "filename": project_id},
+            status_code=404,
+        )
+    return templates.TemplateResponse(request, "timeline.html", {"t": timeline.serialize(built)})
 
 
 @app.get("/health")

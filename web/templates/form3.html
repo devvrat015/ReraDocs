@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Form 3 analysis - {{ doc.filename }}{% endblock %}
-{% macro val(v) %}{% if v.amount %}{{ "{:,}".format(v.amount|float|round|int) }}{% elif v.raw_text %}{{ v.raw_text }}{% else %}&mdash;{% endif %}{% if v.status == 'ambiguous' %} <span class="badge ambiguous" title="{{ (v.validation_errors or [''])|first }}">please check</span>{% endif %}{% endmacro %}
+{% macro val(v) %}{% if v.amount %}{{ "{:,}".format(v.amount|float|round|int) }}{% elif v.raw_text %}{{ v.raw_text }}{% else %}&mdash;{% endif %}{{ mark(v) }}{% endmacro %}
+{% macro mark(v) %}{% if v.status == 'ambiguous' %} <span class="badge ambiguous" title="{{ (v.validation_errors or [])|join('; ') }}">{% if v.page in a.get('unclear_pages', []) %}unclear, check the PDF (page {{ v.page }}){% else %}please check{% endif %}</span>{% endif %}{% endmacro %}
 {% macro num(a) %}{{ "{:,.2f}".format(a|float).replace('.00', '') }}{% endmacro %}
 {% macro money(a) %}{% if a %}{{ "{:,}".format(a|float|round|int) }}{% else %}&mdash;{% endif %}{% endmacro %}
 {% block content %}
@@ -16,7 +17,7 @@
     <tr><th>Promoter</th><td>{{ val(a.promoter) }}</td>
         <th>Project</th>
         <td>
-          {% if a.project_name.status == 'found' %}
+          {% if a.project_name.raw_text %}
             {{ val(a.project_name) }}
           {% elif a.project_name_from_manifest %}
             {{ a.project_name_from_manifest }}
@@ -27,7 +28,7 @@
         </td></tr>
     <tr><th>RERA number</th>
         <td>{{ val(a.rera_number) }}
-            {% if a.rera_number.status != 'found' %}<span class="badge ambiguous">{{ a.rera_number.status }}</span>{% endif %}</td>
+            {% if a.rera_number.status not in ('found', 'ambiguous') %}<span class="badge ambiguous">{{ a.rera_number.status }}</span>{% endif %}</td>
         <th>Certificate as on</th><td>{{ val(a.certificate_as_on_date) }}</td></tr>
     <tr><th>Registered office</th><td colspan="3">{{ val(a.registered_office) }}</td></tr>
     <tr><th>Project address</th><td colspan="3">{{ val(a.project_address) }}</td></tr>
@@ -40,8 +41,10 @@
 {% set unsold_doubt = a.unsold_rows|selectattr('check')|list|length %}
 <div class="card">
   <h2>Please check before using</h2>
-  {% if failed or unverified or sold_doubt or unsold_doubt %}
+  {% set unclear = a.get('unclear_pages', []) %}
+  {% if failed or unverified or sold_doubt or unsold_doubt or unclear %}
   <ul>
+    {% if unclear %}<li><span class="badge ambiguous">unclear, check the PDF</span> Page{{ 's' if unclear|length > 1 }} {{ unclear|join(', ') }} {{ 'are' if unclear|length > 1 else 'is' }} badly scanned. Values read from there can have a wrong digit, so compare them with the PDF.</li>{% endif %}
     {% for c in failed %}<li><span class="badge not_found">does not match</span> {{ c.description }}{% if c.expected is not none and c.observed is not none %} &mdash; expected {{ num(c.expected) }}, found {{ num(c.observed) }}{% endif %}</li>{% endfor %}
     {% for c in unverified %}<li><span class="badge ambiguous">not verified</span> {{ c.message }}</li>{% endfor %}
     {% if sold_doubt %}<li><span class="badge ambiguous">rows</span> {{ sold_doubt }} of {{ a.sold_rows|length }} sold rows are marked below</li>{% endif %}
@@ -89,7 +92,7 @@
 <div class="card">
   <h2>Withdrawal position</h2>
   <table>
-    <tr><th>Completion</th><td>{{ a.percent_completion.raw_text or '&mdash;'|safe }}</td></tr>
+    <tr><th>Completion</th><td>{{ a.percent_completion.raw_text or '&mdash;'|safe }}{{ mark(a.percent_completion) }}</td></tr>
     <tr><th>Gross withdrawable</th><td>{{ val(a.gross_withdrawable) }}</td></tr>
     <tr><th>Already withdrawn</th><td>{{ val(a.amount_withdrawn) }}</td></tr>
     <tr><th>Net withdrawable under this certificate</th>
@@ -157,10 +160,10 @@
   <table>
     <tr><th>Balance cost to complete</th><td>{{ val(a.balance_cost_to_complete) }}</td>
         <th>Balance receivables (sold)</th><td>{{ val(a.balance_receivables_sold) }}</td></tr>
-    <tr><th>Unsold area</th><td>{{ a.unsold_area.raw_text or '&mdash;'|safe }}</td>
+    <tr><th>Unsold area</th><td>{{ a.unsold_area.raw_text or '&mdash;'|safe }}{{ mark(a.unsold_area) }}</td>
         <th>Estimated unsold proceeds</th><td>{{ val(a.estimated_unsold_proceeds) }}</td></tr>
     <tr><th>Estimated total receivables</th><td>{{ val(a.estimated_total_receivables) }}</td>
-        <th>Deposit rule</th><td>{{ a.deposit_rule_percent.raw_text or '&mdash;'|safe }}</td></tr>
+        <th>Deposit rule</th><td>{{ a.deposit_rule_percent.raw_text or '&mdash;'|safe }}{{ mark(a.deposit_rule_percent) }}</td></tr>
     {% if a.get('deposit_amount', {}).get('amount') %}<tr><th>Amount to deposit</th><td>{{ val(a.deposit_amount) }}</td><th></th><td></td></tr>{% endif %}
     <tr><th>Bank deposits</th><td>{{ val(a.bank_deposits) }}</td>
         <th>Bank withdrawals</th><td>{{ val(a.bank_withdrawals) }}</td></tr>
@@ -181,7 +184,7 @@
   <table>
     <tr><th>Particulars</th><th>Amounts</th><th>Page</th></tr>
     {% for row in a.finance_rows %}
-    <tr><td>{{ row.particulars }}</td><td>{{ row.raw|join(' &middot; ')|safe }}</td><td>{{ row.page }}</td></tr>
+    <tr><td>{{ row.particulars }}</td><td>{{ row.raw|join(' &middot; ')|safe }}</td><td>{{ row.page }}{% if row.page in a.get('unclear_pages', []) %} <span class="badge ambiguous">unclear, check the PDF</span>{% endif %}</td></tr>
     {% endfor %}
   </table>
   {% endif %}
