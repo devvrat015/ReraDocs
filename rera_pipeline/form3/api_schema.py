@@ -24,6 +24,7 @@ from .schema import Check, CostLine, Form3Analysis, Section, UnitRow, Value
 # otherwise would overstate what the data actually carries.
 FIELD_LABELS: dict[str, str] = {
     "promoter": "Promoter",
+    "ca_office_address": "CA Office Address",
     "project_name": "Project Name",
     "project_address": "Project Address",
     "registered_office": "Registered Office",
@@ -39,6 +40,7 @@ FIELD_LABELS: dict[str, str] = {
     "estimated_unsold_proceeds": "Estimated Unsold Sales Proceeds",
     "estimated_total_receivables": "Estimated Total Receivables",
     "deposit_rule_percent": "Designated Account Deposit Rule (%)",
+    "deposit_amount": "Amount to be Deposited in Designated Account",
     "bank_deposits": "Designated Account Deposits",
     "bank_withdrawals": "Designated Account Withdrawals",
     "bank_closing_balance": "Designated Account Closing Balance",
@@ -61,10 +63,10 @@ VALUE_FIELDS: list[str] = [
     "gross_withdrawable", "amount_withdrawn", "net_withdrawable",
     "balance_cost_to_complete", "balance_receivables_sold", "unsold_area",
     "estimated_unsold_proceeds", "estimated_total_receivables",
-    "deposit_rule_percent", "bank_deposits", "bank_withdrawals",
+    "deposit_rule_percent", "deposit_amount", "bank_deposits", "bank_withdrawals",
     "bank_closing_balance", "ca_firm", "ca_name", "ca_frn",
     "ca_membership_no", "ca_udin", "certificate_date", "certificate_place",
-    "ca_comments", "unsold_ready_reckoner_rate",
+    "ca_comments", "unsold_ready_reckoner_rate", "ca_office_address",
 ]
 
 # DEV-28's exact wording uses "missing"; this package has always said
@@ -135,6 +137,7 @@ def serialize_cost_line(line: CostLine) -> dict[str, Any]:
 def serialize_unit_row(row: UnitRow) -> dict[str, Any]:
     return {
         "granularity": row.granularity,
+        "serial_no": row.serial_no,
         "wing": row.wing,
         "unit_number": row.unit_number,
         "carpet_area": row.carpet_area,
@@ -208,10 +211,15 @@ def rebuild_analysis(stored: dict[str, Any]) -> Form3Analysis:
         sold_totals=_rebuild_unit_row(stored["sold_totals"]),
         sold_totals_source=stored.get("sold_totals_source", "none"),
         unsold_rows=[_rebuild_unit_row(r) for r in stored.get("unsold_rows", [])],
+        sold_subtotals=stored.get("sold_subtotals", []),
+        unsold_totals=_rebuild_unit_row(stored.get("unsold_totals") or {"granularity": "aggregate"}),
+        ready_reckoner_rates=stored.get("ready_reckoner_rates", []),
         finance_rows=stored.get("finance_rows", []),
+        bank_accounts=stored.get("bank_accounts", []),
         sections=[Section(**s) for s in stored.get("sections", [])],
         checks=[Check(**c) for c in stored.get("checks", [])],
         warnings=stored.get("warnings", []),
+        unclear_pages=stored.get("unclear_pages", []),
     )
     for name in VALUE_FIELDS:
         if name in stored:
@@ -251,9 +259,14 @@ def serialize_form3_analysis(
     out["sold_totals"] = serialize_unit_row(analysis.sold_totals)
     out["sold_totals_source"] = analysis.sold_totals_source
     out["unsold_rows"] = [serialize_unit_row(r) for r in analysis.unsold_rows]
+    out["unsold_totals"] = serialize_unit_row(analysis.unsold_totals)
+    out["sold_subtotals"] = analysis.sold_subtotals
+    out["ready_reckoner_rates"] = analysis.ready_reckoner_rates
 
     out["finance_rows"] = analysis.finance_rows
+    out["bank_accounts"] = analysis.bank_accounts
     out["sections"] = [serialize_section(s) for s in analysis.sections]
     out["checks"] = [serialize_check(c) for c in analysis.checks]
     out["warnings"] = analysis.warnings
+    out["unclear_pages"] = analysis.unclear_pages
     return out

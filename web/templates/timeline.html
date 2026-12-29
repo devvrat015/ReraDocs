@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{ t.project_name }} - Form 3 timeline</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f5f7; --panel: #ffffff; --border: #e2e4e9; --grid: #ececf0;
+    --text: #191919; --muted: #666666; --accent: #2370cd;
+    --series-1: #257de0; --series-2: #f47230;
+    --warn-bg: #fffbeb; --warn-border: #fde68a; --warn-text: #92400e; --year: #f3f4f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #121212; --panel: #191919; --border: #333333; --grid: #2a2a2a;
+      --text: #efefef; --muted: #9c9c9c; --accent: #6aabf1;
+      --series-1: #338ced; --series-2: #e76624;
+      --warn-bg: #3a2d05; --warn-border: #5c4608; --warn-text: #fcd34d; --year: #222222;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+           padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 2px; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  a { color: var(--accent); }
+  header a { font-size: 13px; }
+  main { max-width: 1400px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .filters { display: flex; gap: 14px; align-items: center; font-size: 13px; flex-wrap: wrap; }
+  select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
+  .tile .label { font-size: 12px; color: var(--muted); }
+  .tile .value { font-size: 24px; font-weight: 600; margin: 2px 0; }
+  .tile .delta { font-size: 12px; color: var(--muted); }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); min-height: 18px; }
+  .key { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 5px; }
+  .plot { position: relative; }
+  svg { display: block; width: 100%; height: auto; overflow: visible; }
+  svg text { font-size: 11px; fill: var(--muted); }
+  svg text.end { fill: var(--text); font-weight: 600; }
+  .tip { position: absolute; top: 0; pointer-events: none; background: var(--panel); border: 1px solid var(--border);
+         border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; }
+  .tip b { margin-right: 6px; }
+  .tip .date { color: var(--muted); }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; font-size: 12.5px; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; vertical-align: top; white-space: nowrap; }
+  th { font-weight: 600; color: var(--muted); }
+  th:first-child, td:first-child { text-align: left; position: sticky; left: 0; background: var(--panel); }
+  tr.year td { background: var(--year); font-weight: 600; text-align: left; }
+  .change { display: block; font-size: 11px; color: var(--muted); }
+  .check { color: var(--warn-text); background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 4px;
+           font-size: 10px; padding: 0 4px; margin-left: 4px; cursor: help; }
+  .notice { background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text); border-radius: 8px;
+            padding: 10px 14px; font-size: 13px; }
+  .note { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>{{ t.project_name }}: Form 3 timeline</h1>
+    <div class="sub">{{ t.project_id }} · {{ t.snapshots|length }} form{{ '' if t.snapshots|length == 1 else 's' }} read{% if t.unread %} · {{ t.unread|length }} not read yet{% endif %}</div>
+  </div>
+  <a href="/studio?project={{ t.project_id|urlencode }}">Ask the chatbot about this project</a>
+</header>
+<main>
+  {% if not t.snapshots %}<div class="notice">None of this project's Form 3s has been read yet.</div>{% endif %}
+  <div class="filters" id="filters">
+    <label>Year from <select id="from"></select></label>
+    <label>to <select id="to"></select></label>
+    <label>Show <select id="show"><option value="1">March, year to year</option><option value="2">June, year to year</option><option value="3">September, year to year</option><option value="4">December, year to year</option><option value="all">every form</option></select></label>
+  </div>
+  <div class="tiles" id="tiles"></div>
+  <div class="charts" id="charts"></div>
+  <div class="panel" id="tablePanel">
+    <h2 id="tableTitle"></h2>
+    <div class="sub" id="tableNote"></div>
+    <div class="scroll"><table id="table"></table></div>
+    <p class="note"><span class="check">check</span> means the value is doubtful: point at it for the reason, and compare it with the PDF. "–" means blank in the form, or not read.</p>
+  </div>
+  {% if t.unread %}
+  <div class="panel"><h2>On file, not read yet</h2>
+    {% for d in t.unread %}<div class="sub">{{ d.filename }}</div>{% endfor %}</div>
+  {% endif %}
+</main>
+<script>
+const DATA = {{ t|tojson }};
+const METRICS_THAT_GROW = new Set(DATA.metrics.filter(m => m.grows).map(m => m.key));
+const $ = id => document.getElementById(id);
+const forms = DATA.snapshots.map(s => ({ ...s, time: s.as_on ? Date.parse(s.as_on) : null, year: s.as_on ? s.as_on.slice(0, 4) : "Date not read",
+  quarter: s.as_on ? Math.ceil(Number(s.as_on.slice(5, 7)) / 3) : null }));
+const QUARTERS = [null, "March", "June", "September", "December"];
+const quarter = () => Number($("show").value) || null;     // null: every form
+const years = [...new Set(forms.filter(f => f.time).map(f => f.year))];
+
+function el(tag, attrs = {}, text) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text != null) node.textContent = text;
+  return node;
+}
+function svg(tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text != null) node.textContent = text;
+  return node;
+}
+const plain = (n, places) => n.toLocaleString("en-IN", { maximumFractionDigits: places, minimumFractionDigits: places });
+function short(fact, signed) {
+  const n = Number(fact.value), size = Math.abs(n);
+  const sign = n < 0 ? "−" : signed && n > 0 ? "+" : "";
+  if (fact.kind === "money") return sign + "₹" + plain(size / 1e7, 2) + (signed === undefined ? "" : " cr");
+  if (fact.kind === "percent") return sign + plain(size, 2) + (signed ? " pts" : "%");
+  return sign + plain(size, 0);
+}
+function day(form) {
+  const d = new Date(form.time);
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+}
+function badge(reason) {
+  return el("span", { class: "check", title: reason, tabindex: 0, "aria-label": "Check: " + reason }, "check");
+}
+
+function chosen() {
+  const from = $("from").value, to = $("to").value;
+  let out = forms.filter(f => !f.time || (f.year >= from && f.year <= to));
+  // The last date in that quarter of each year; two forms for one date both stay.
+  if (quarter()) out = out.filter(f => f.quarter === quarter())
+    .filter((f, _, all) => !all.some(g => g.year === f.year && g.time > f.time));
+  return out;
+}
+
+function tiles(list) {
+  const box = $("tiles"); box.replaceChildren();
+  const last = [...list].reverse().find(f => f.time), first = list.find(f => f.time);
+  if (!last) return;
+  for (const key of ["completion", "incurred", "balance_cost", "sold", "received", "withdrawn"]) {
+    const metric = DATA.metrics.find(m => m.key === key), now = last.metrics[key], then = first.metrics[key];
+    const tile = el("div", { class: "panel tile" });
+    tile.append(el("div", { class: "label" }, metric.label));
+    const value = el("div", { class: "value" }, now ? short(now, false) : "–");
+    if (now) value.title = now.shown;
+    if (now && now.doubt) value.append(badge(now.doubt));
+    tile.append(value);
+    if (now && then && first.time < last.time)
+      tile.append(el("div", { class: "delta" }, `${short({ kind: now.kind, value: Number(now.value) - Number(then.value) }, true)} since ${day(first)}`));
+    tile.append(el("div", { class: "delta" }, `on ${day(last)}`));
+    box.append(tile);
+  }
+}
+
+const CHARTS = [
+  { title: "Completion", unit: "% of the estimated cost", series: [["completion", "Completion"]], scale: 1, tick: v => v + "%", top: 100 },
+  { title: "Cost of the project", unit: "₹ crore", series: [["estimated", "Estimated"], ["incurred", "Incurred"]], scale: 1e7, tick: v => plain(v, 0) },
+  { title: "Flats", unit: "number listed", series: [["sold", "Sold"], ["unsold", "Unsold"]], scale: 1, tick: v => plain(v, 0) },
+  { title: "Money from buyers", unit: "₹ crore", series: [["received", "Received"], ["due", "Still due"]], scale: 1e7, tick: v => plain(v, 0) },
+];
+function ticks(max) {
+  const raw = max / 4, power = 10 ** Math.floor(Math.log10(raw));
+  const step = Math.max(1, [1, 2, 2.5, 5, 10].map(m => m * power).find(s => s >= raw));
+  return Array.from({ length: Math.ceil(max / step) + 1 }, (_, i) => i * step);
+}
+function chart(spec, list) {
+  const W = 420, H = 210, L = 44, R = 52, T = 10, B = 24;
+  // Two forms for one date: the later one is drawn, both are in the table.
+  const points = list.filter((f, i) => f.time && !(list[i + 1] && list[i + 1].time === f.time));
+  const lines = spec.series.map(([key, name], i) => ({ name, color: `var(--series-${i + 1})`,
+    at: points.filter(p => p.metrics[key]).map(p => ({ form: p, fact: p.metrics[key], y: Number(p.metrics[key].value) / spec.scale })) }))
+    .filter(l => l.at.length);
+  const box = el("div", { class: "panel" });
+  box.append(el("h2", {}, spec.title), el("div", { class: "sub" }, spec.unit));
+  if (!lines.length || points.length < 2) {
+    box.append(el("p", { class: "note" }, "Needs at least two forms with this figure."));
+    return box;
+  }
+  const legend = el("div", { class: "legend" });
+  if (lines.length > 1) for (const line of lines) {
+    const item = el("span"), key = el("span", { class: "key" });
+    key.style.background = line.color; item.append(key, line.name); legend.append(item);
+  }
+  box.append(legend);
+  const highest = Math.max(...lines.flatMap(l => l.at.map(p => p.y)), 1);
+  const marks = ticks(spec.top ? Math.max(spec.top, highest) : highest), top = marks[marks.length - 1];
+  const t0 = points[0].time, t1 = points[points.length - 1].time;
+  const x = t => L + (W - L - R) * (t - t0) / (t1 - t0), y = v => H - B - (H - T - B) * v / top;
+  const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: 0, "aria-label": `${spec.title} over time. The same figures are in the table below.` });
+  for (const v of marks) {
+    s.append(svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--grid)" }),
+             svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, spec.tick(v)));
+  }
+  if (quarter()) {
+    let room = Infinity;
+    for (const p of [...points].reverse()) {
+      if (room - x(p.time) < 52) continue;      // the later of two close dates is named
+      room = x(p.time);
+      s.append(svg("text", { x: room, y: H - 6, "text-anchor": "middle" }, day(p).split(" ").slice(1).join(" ")));
+    }
+  } else for (let year = new Date(t0).getUTCFullYear(); year <= new Date(t1).getUTCFullYear() + 1; year++) {
+    const t = Date.UTC(year, 0, 1);
+    if (t < t0 || t > t1) continue;
+    s.append(svg("line", { x1: x(t), x2: x(t), y1: H - B, y2: H - B + 4, stroke: "var(--muted)" }),
+             svg("text", { x: x(t), y: H - 6, "text-anchor": "middle" }, year));
+  }
+  const cross = svg("line", { y1: T, y2: H - B, stroke: "var(--muted)", visibility: "hidden" });
+  s.append(cross);
+  const ends = [];
+  for (const line of lines) {
+    s.append(svg("path", { d: line.at.map((p, i) => (i ? "L" : "M") + x(p.form.time) + " " + y(p.y)).join(""),
+                           fill: "none", stroke: line.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    for (const p of line.at) s.append(svg("circle", { cx: x(p.form.time), cy: y(p.y), r: 4, fill: line.color, stroke: "var(--panel)", "stroke-width": 2 }));
+    const last = line.at[line.at.length - 1];
+    ends.push({ x: x(last.form.time) + 8, y: y(last.y) + 4, text: spec.tick(last.y > 100 ? Math.round(last.y) : Number(last.y.toFixed(1))) });
+  }
+  if (ends.length < 2 || Math.abs(ends[0].y - ends[1].y) > 13)
+    for (const e of ends) s.append(svg("text", { x: e.x, y: e.y, class: "end" }, e.text));
+  const plot = el("div", { class: "plot" }), tip = el("div", { class: "tip", hidden: "" });
+  let at = points.length - 1;
+  const show = i => {
+    at = i; const form = points[i], px = x(form.time);
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", { class: "date" }, form.when)); tip.hidden = false;
+    for (const line of lines) {
+      const p = line.at.find(q => q.form === form), row = el("div"), key = el("span", { class: "key" });
+      key.style.background = line.color;
+      row.append(key, el("b", {}, p ? short(p.fact, false) : "–"), line.name + (p && p.fact.doubt ? " (check)" : ""));
+      tip.append(row);
+    }
+    const share = px / W;
+    tip.style.left = share < .5 ? `calc(${share * 100}% + 10px)` : ""; tip.style.right = share < .5 ? "" : `calc(${(1 - share) * 100}% + 10px)`;
+  };
+  const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+  s.addEventListener("pointermove", e => {
+    const r = s.getBoundingClientRect(), px = (e.clientX - r.left) / r.width * W;
+    show(points.reduce((best, p, i) => Math.abs(x(p.time) - px) < Math.abs(x(points[best].time) - px) ? i : best, 0));
+  });
+  s.addEventListener("pointerleave", hide); s.addEventListener("blur", hide); s.addEventListener("focus", () => show(at));
+  s.addEventListener("keydown", e => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (move) { e.preventDefault(); show(Math.min(points.length - 1, Math.max(0, at + move))); }
+  });
+  plot.append(s, tip); box.append(plot);
+  return box;
+}
+
+function table(list) {
+  const yearly = quarter() !== null, head = el("tr");
+  $("tableTitle").textContent = yearly ? `${QUARTERS[quarter()]} of each year` : "Every form, by the date it covers";
+  $("tableNote").textContent = "Amounts in ₹ crore; point at one for the exact figure and its page. " + (yearly
+    ? "The small line is the change since the year above."
+    : "The small line is the change since the form before.");
+  head.append(el("th", {}, yearly ? "Year" : "Form covers"));
+  for (const m of DATA.metrics) head.append(el("th", { title: m.label }, m.short));
+  const rows = [head]; let year = null;
+  list.forEach((form, i) => {
+    if (!yearly && form.year !== year) {
+      year = form.year;
+      const row = el("tr", { class: "year" }); row.append(el("td", { colspan: DATA.metrics.length + 1 }, year)); rows.push(row);
+    }
+    const row = el("tr"), name = el("td");
+    if (yearly) name.append(el("b", {}, `${QUARTERS[form.quarter].slice(0, 3)} ${form.year}`), el("br"));
+    name.append(el("a", { href: `/documents/${form.document_id}/form3`, title: form.filename }, form.time ? day(form) : "Date not read"));
+    const about = [form.date_is_signing ? "signing date, no other date stated" : form.signed ? "signed " + day({ time: Date.parse(form.signed) }) : ""];
+    if (form.same_date > 1) about.push(`one of ${form.same_date} forms for this date`);
+    for (const line of about.filter(Boolean)) name.append(el("span", { class: "change" }, line));
+    row.append(name);
+    for (const m of DATA.metrics) {
+      const fact = form.metrics[m.key], cell = el("td");
+      if (!fact) { cell.textContent = "–"; row.append(cell); continue; }
+      cell.append(el("span", { title: fact.shown + (fact.page ? `, page ${fact.page}` : "") }, short(fact)));
+      if (fact.doubt) cell.append(badge(fact.doubt));
+      const earlier = yearly && list.filter(f => f.time < form.time).pop(), before = earlier && earlier.metrics[m.key];
+      const change = yearly ? before && { kind: fact.kind, value: Number(fact.value) - Number(before.value),
+        doubt: METRICS_THAT_GROW.has(m.key) && Number(fact.value) < Number(before.value)
+          ? `it went down since ${day(earlier)}, which is unusual for a running total: check that the PDF says so` : null } : form.changes[m.key];
+      if (change) {
+        const line = el("span", { class: "change" }, Number(change.value) === 0 ? "no change" : short(change, true));
+        if (change.doubt && change.doubt.includes("it went down")) line.append(badge(change.doubt));
+        cell.append(line);
+      }
+      row.append(cell);
+    }
+    rows.push(row);
+  });
+  $("table").replaceChildren(...rows);
+}
+
+function draw() {
+  const list = chosen();
+  tiles(list); $("charts").replaceChildren(...CHARTS.map(c => chart(c, list))); table(list);
+}
+for (const y of years) { $("from").append(el("option", {}, y)); $("to").append(el("option", {}, y)); }
+for (const option of $("show").options) option.disabled = option.value !== "all" && !forms.some(f => f.quarter === Number(option.value));
+if ($("show").selectedOptions[0].disabled) $("show").value = "all";
+if (years.length) { $("from").value = years[0]; $("to").value = years[years.length - 1]; }
+for (const id of ["from", "to", "show"]) $(id).addEventListener("change", draw);
+if (forms.length) draw(); else for (const id of ["filters", "tiles", "charts", "tablePanel"]) $(id).hidden = true;
+</script>
+</body>
+</html>

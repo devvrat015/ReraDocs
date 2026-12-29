@@ -103,6 +103,7 @@ class UnitRow:
     extraction code itself always knew which list a row came from.
     """
     granularity: str                      # unit | aggregate | unknown
+    serial_no: Optional[str] = None
     wing: Optional[str] = None
     unit_number: Optional[str] = None
     carpet_area: Optional[str] = None
@@ -117,6 +118,8 @@ class UnitRow:
     remarks: Optional[str] = None
     page: Optional[int] = None
     raw_cells: list[str] = field(default_factory=list)
+    # Why a person should look at this row on the page, if they should.
+    check: Optional[str] = None
 
 
 @dataclass
@@ -181,6 +184,11 @@ class Form3Analysis:
     sold_totals_source: str = "none"          # printed | row_sum | none
     unsold_rows: list[UnitRow] = field(default_factory=list)
     unsold_ready_reckoner_rate: Value = field(default_factory=Value)
+    # Totals printed part-way down the sold table, one per wing or block.
+    sold_subtotals: list[dict[str, Any]] = field(default_factory=list)
+    unsold_totals: UnitRow = field(default_factory=lambda: UnitRow(granularity="aggregate"))
+    # One entry per floor band: {"floors": "1st to 4th", "rate": "67720", "page": 5}
+    ready_reckoner_rates: list[dict[str, Any]] = field(default_factory=list)
 
     # --- reconciliation (Table D) ---
     balance_cost_to_complete: Value = field(default_factory=Value)
@@ -189,6 +197,8 @@ class Form3Analysis:
     estimated_unsold_proceeds: Value = field(default_factory=Value)
     estimated_total_receivables: Value = field(default_factory=Value)
     deposit_rule_percent: Value = field(default_factory=Value)
+    # The rupee amount to be deposited, where the form prints one.
+    deposit_amount: Value = field(default_factory=Value)
 
     # --- bank account (Table E) ---
     bank_deposits: Value = field(default_factory=Value)
@@ -197,9 +207,13 @@ class Form3Analysis:
 
     # --- means of finance (Table F) ---
     finance_rows: list[dict[str, Any]] = field(default_factory=list)
+    # One entry per designated account: {"account", "opening", "deposits",
+    # "withdrawals", "closing", "page"}
+    bank_accounts: list[dict[str, Any]] = field(default_factory=list)
 
     # --- CA sign-off (Table G) ---
     ca_firm: Value = field(default_factory=Value)
+    ca_office_address: Value = field(default_factory=Value)
     ca_name: Value = field(default_factory=Value)
     ca_frn: Value = field(default_factory=Value)
     ca_membership_no: Value = field(default_factory=Value)
@@ -209,6 +223,8 @@ class Form3Analysis:
     ca_comments: Value = field(default_factory=Value)
 
     # --- meta ---
+    # Badly scanned pages that certificate values were read from.
+    unclear_pages: list[int] = field(default_factory=list)
     sections: list[Section] = field(default_factory=list)
     checks: list[Check] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)

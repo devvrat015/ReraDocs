@@ -11,6 +11,7 @@ PyPI packages, reachable because pip only needs pypi.org/files.pythonhosted.org.
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -24,6 +25,8 @@ from tesserocr import RIL, iterate_level
 from . import config
 
 _API: Optional["tesserocr.PyTessBaseAPI"] = None
+_CELL_API: Optional["tesserocr.PyTessBaseAPI"] = None
+_NUMBER_API: Optional["tesserocr.PyTessBaseAPI"] = None
 
 
 class OcrNotAvailable(RuntimeError):
@@ -37,7 +40,7 @@ def _tessdata_dir() -> str:
             "'tessdata-eng' PyPI packages, or set TESSDATA_PREFIX."
         )
     path = str(config.TESSDATA_PATH)
-    return path if path.endswith(("\\", "/")) else path + "\\"
+    return path if path.endswith(("\\", "/")) else path + "/"
 
 
 def _get_api() -> "tesserocr.PyTessBaseAPI":
@@ -58,23 +61,197 @@ def available_languages() -> list[str]:
 def preprocess(img: Image.Image) -> Image.Image:
     """Grayscale + Otsu binarization + bounded deskew (<= 5 degrees).
 
-    Deliberately conservative: DEV-4's extraction-methods-and-risks.md
-    warns that aggressive line removal/thresholding can erase Devanagari
-    strokes, strikeouts and decimal points. This only binarizes and
-    straightens near-upright scans; it does not attempt table-line
-    removal, denoising or upscaling.
+    The binarized page is what ruling-line detection works on. It is *not*
+    what gets recognized: see `ocr_image`.
     """
-    arr = np.array(img.convert("L"))
-    _, binarized = cv2.threshold(arr, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return Image.fromarray(_page_arrays(img)[1])
+
+
+def _page_arrays(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    """(grayscale, binarized) page, deskewed identically so coordinates match."""
+    gray = np.array(img.convert("L"))
+    _, binarized = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     angle = _estimate_skew(binarized)
-    if 0.1 < abs(angle) <= 5.0:
+    if abs(angle) > 5.0:
+        angle = 0.0
+    # The estimate above comes from the outline of all the ink, which a stray
+    # mark can swing by degrees on a straight page. Where the text lines
+    # clearly disagree with it, believe the text lines.
+    measured = _text_line_skew(binarized)
+    if abs(angle - measured) > 0.5:
+        angle = measured
+    if abs(angle) > 0.1:
         h, w = binarized.shape
         matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
-        binarized = cv2.warpAffine(
-            binarized, matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        gray, binarized = (
+            cv2.warpAffine(a, matrix, (w, h), flags=cv2.INTER_CUBIC,
+                           borderMode=cv2.BORDER_REPLICATE)
+            for a in (gray, binarized)
         )
-    return Image.fromarray(binarized)
+    return gray, binarized
+
+
+# Full-page pass: anything lighter than this is paper, not ink.
+_PAPER_LEVEL = 225
+# Cells are recognized smaller than rendered (300 DPI -> ~210): the source
+# scans are ~150 DPI, and the upscaled glyph edges cost digits.
+_CELL_SCALE = 0.7
+# A table in very small type (rows under 25 px) needs enlarging instead. No
+# one size reads every such cell, so each is read as (scale, margin) below
+# and the majority wins.
+_SMALL_CELL_HEIGHT = 25
+_SMALL_CELL_READINGS = ((1.25, 4), (1.5, 3), (1.75, 3))
+
+
+def _rule_mask(binarized: np.ndarray) -> np.ndarray:
+    """Pixels belonging to table rules (long straight runs only)."""
+    ink = cv2.bitwise_not(binarized)
+    runs = [
+        cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, size))
+        for size in ((60, 1), (1, 60))
+    ]
+    return cv2.dilate(cv2.bitwise_or(*runs), np.ones((3, 3), np.uint8))
+
+
+def _table_cells(rules: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """(x, y, w, h) of every area fully enclosed by rules and cell-sized."""
+    grid = cv2.dilate(rules, np.ones((3, 3), np.uint8))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(cv2.bitwise_not(grid), connectivity=4)
+    height, width = rules.shape
+    # Rectangular areas only: an L-shaped or ragged region's bounding box
+    # takes in its neighbours' text, which then gets read twice.
+    return [
+        (int(x), int(y), int(w), int(h)) for x, y, w, h, area in stats[1:count]
+        if 16 <= h <= height // 3 and 25 <= w <= width * 0.9 and area >= 0.85 * w * h
+    ]
+
+
+def _get_cell_api() -> "tesserocr.PyTessBaseAPI":
+    # English only: with `mar` loaded, table digits come back as Devanagari.
+    global _CELL_API
+    if _CELL_API is None:
+        _CELL_API = tesserocr.PyTessBaseAPI(
+            path=_tessdata_dir(), lang="eng", psm=tesserocr.PSM.SINGLE_BLOCK
+        )
+    return _CELL_API
+
+
+def read_text(binary: np.ndarray, box: tuple[int, int, int, int]) -> str:
+    """Re-read a block of English text; `mar` turns some of it into Devanagari."""
+    x0, y0, x1, y1 = (max(0, int(v)) for v in box)
+    crop = binary[y0:y1, x0:x1]
+    if crop.size == 0:
+        return ""
+    api = _get_cell_api()
+    api.SetImage(Image.fromarray(cv2.copyMakeBorder(
+        crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)))
+    return (api.GetUTF8Text() or "").strip()
+
+
+def read_number(binary: np.ndarray, box: tuple[int, int, int, int]) -> list[str]:
+    """Re-read one numeric cell at a few sizes; the distinct readings.
+
+    For a caller that can tell a right answer from a wrong one (a row that
+    has to add up): a digit misread at one size is often right at another.
+    """
+    global _NUMBER_API
+    if _NUMBER_API is None:
+        _NUMBER_API = tesserocr.PyTessBaseAPI(
+            path=_tessdata_dir(), lang="eng", psm=tesserocr.PSM.SINGLE_LINE)
+        _NUMBER_API.SetVariable("tessedit_char_whitelist", "0123456789,.-")
+    x0, y0, x1, y1 = (max(0, int(v)) for v in box)
+    crop = binary[y0:y1, x0:x1].copy()
+    if crop.size == 0 or (crop < 128).sum() < 10:
+        return []
+    crop[_rule_mask(crop) > 0] = 255
+    readings: list[str] = []
+    for scale in (0.7, 1.0, 1.4, 2.0, 1.25, 1.75):
+        sized = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        sized = cv2.copyMakeBorder(sized, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+        _NUMBER_API.SetImage(Image.fromarray(sized))
+        text = (_NUMBER_API.GetUTF8Text() or "").strip().strip(".,")
+        if text and text not in readings:
+            readings.append(text)
+    return readings
+
+
+def _read_cells(clean: np.ndarray, cells: list[tuple[int, int, int, int]]) -> list["Word"]:
+    """Recognize each table cell on its own, in page coordinates."""
+    words: list[Word] = []
+    for x, y, w, h in cells:
+        if (clean[y:y + h, x:x + w] < 200).sum() < 30:
+            continue  # blank cell
+        if h >= _SMALL_CELL_HEIGHT:
+            words.extend(_read_cell(clean, (x, y, w, h), _CELL_SCALE, 0))
+            continue
+        readings = [_read_cell(clean, (x, y, w, h), scale, margin)
+                    for scale, margin in _SMALL_CELL_READINGS]
+        texts = [" ".join(word.text for word in reading) for reading in readings]
+        best = max(range(len(readings)), key=lambda i: (
+            bool(texts[i]), texts.count(texts[i]),
+            sum(word.confidence for word in readings[i]) / max(len(readings[i]), 1)))
+        words.extend(readings[best])
+    return words
+
+
+def _read_cell(clean: np.ndarray, cell: tuple[int, int, int, int],
+               scale: float, margin: int) -> list["Word"]:
+    """One reading of one cell, with word boxes in page coordinates."""
+    x, y, w, h = cell
+    pad = 20
+    left, top = max(0, x - margin), max(0, y - margin)
+    crop = clean[top:y + h + margin, left:x + w + margin]
+    crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    crop = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+    api = _get_cell_api()
+    api.SetImage(Image.fromarray(crop))
+    api.Recognize()
+    words = [word for word in _extract_words(api) if word.confidence >= 10]
+    for word in words:
+        word.x0, word.x1 = (int((v - pad) / scale) + left for v in (word.x0, word.x1))
+        word.y0, word.y1 = (int((v - pad) / scale) + top for v in (word.y0, word.y1))
+    return words
+
+
+def _overlaps(a: "Word", b: "Word") -> bool:
+    w = min(a.x1, b.x1) - max(a.x0, b.x0)
+    h = min(a.y1, b.y1) - max(a.y0, b.y0)
+    if w <= 0 or h <= 0:
+        return False
+    smaller = min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0))
+    return smaller > 0 and w * h > 0.3 * smaller
+
+
+def text_from_words(words: list["Word"]) -> str:
+    """Flat page text, one visual line per line, left to right."""
+    if not words:
+        return ""
+    # The page's typical height, not the word's own: one tall stamp or
+    # signature "word" would otherwise weld neighbouring lines together.
+    reach = 0.6 * float(np.median([w.y1 - w.y0 for w in words]))
+    lines: list[list[Word]] = []
+    for word in sorted(words, key=lambda w: w.cy):
+        if lines and abs(word.cy - sum(w.cy for w in lines[-1]) / len(lines[-1])) <= reach:
+            lines[-1].append(word)
+        else:
+            lines.append([word])
+    return "\n".join(" ".join(w.text for w in sorted(line, key=lambda w: w.x0)) for line in lines)
+
+
+def _text_line_skew(binary_arr: np.ndarray) -> float:
+    """Rotation (degrees, within +/-5) that makes rows of text and rules sharpest."""
+    ink = cv2.resize(cv2.bitwise_not(binary_arr), None, fx=0.4, fy=0.4,
+                     interpolation=cv2.INTER_AREA)
+    h, w = ink.shape
+
+    def sharpness(angle: float) -> float:
+        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+        profile = cv2.warpAffine(ink, matrix, (w, h), flags=cv2.INTER_NEAREST).sum(
+            axis=1, dtype=np.float64)
+        return float((np.diff(profile) ** 2).sum())
+
+    return max((round(float(a), 1) for a in np.arange(-5.0, 5.05, 0.1)), key=sharpness)
 
 
 def _estimate_skew(binary_arr: np.ndarray) -> float:
@@ -131,36 +308,112 @@ class OcrResult:
     preprocessed: bool = True
 
 
-def ocr_image(img: Image.Image, preprocess_image: bool = True) -> OcrResult:
+def ocr_image(img: Image.Image) -> OcrResult:
     """Run Tesseract OCR on a single rendered page image.
 
-    Word boxes come from the same single Recognize() pass as the flat
-    text, so capturing geometry costs nothing extra. The flat text's
-    reading order is unreliable on multi-column layouts (Tesseract can
-    emit a two-column table's lines out of visual order); the word boxes
-    are what the Form 3 analyser uses to rebuild rows correctly.
+    Three things matter on these scans, each measured against values read
+    off the page by eye (24K Atria: 126 of 187 found without them, 185
+    with):
+      * grayscale, not binarized -- one global threshold erases faint print;
+      * table rules erased -- left in, they swallow whole cells;
+      * each ruled cell also read on its own, so Tesseract's page layout
+        analysis cannot skip it.
+    Cell readings win; the full-page pass supplies everything outside the
+    grid and anything a cell reading lacked.
     """
-    api = _get_api()
     t0 = time.perf_counter()
-    work_img = preprocess(img) if preprocess_image else img
-    api.SetImage(work_img)
+    gray, binarized = _page_arrays(img)
+    rules = _rule_mask(binarized)
+    clean = gray.copy()
+    clean[rules > 0] = 255
+
+    api = _get_api()
+    api.SetImage(Image.fromarray(np.where(clean < _PAPER_LEVEL, clean, 255).astype(np.uint8)))
     api.Recognize()
-    text = api.GetUTF8Text() or ""
-    mean_conf = float(api.MeanTextConf())
-    try:
-        word_confs = list(api.AllWordConfidences())
-    except Exception:
-        word_confs = []
-    words = _extract_words(api)
-    dt_ms = (time.perf_counter() - t0) * 1000
+    page_words = _extract_words(api)
+
+    words = _read_cells(clean, _table_cells(rules))
+    words += [w for w in page_words if not any(_overlaps(w, c) for c in words)]
+
+    confidences = [int(w.confidence) for w in words]
     return OcrResult(
-        text=text,
-        mean_confidence=mean_conf,
-        word_confidences=word_confs,
+        text=text_from_words(words),
+        mean_confidence=float(np.mean(confidences)) if confidences else 0.0,
+        word_confidences=confidences,
         words=words,
-        processing_ms=dt_ms,
-        preprocessed=preprocess_image,
+        processing_ms=(time.perf_counter() - t0) * 1000,
     )
+
+
+def ocr_upright(img: Image.Image) -> tuple[OcrResult, int]:
+    """(reading, degrees the page was turned for it: 0 or 180).
+
+    A page that reads badly may have been scanned upside down, so it is read
+    that way too. Tesseract's own orientation detector is not used: it gets
+    pages full of figures wrong. Sideways scans are not handled."""
+    result = ocr_image(img)
+    if result.mean_confidence < config.TURN_CHECK_THRESHOLD:
+        turned = ocr_image(img.rotate(180))
+        if turned.words and turned.mean_confidence > result.mean_confidence + 5:
+            return turned, 180
+    return result, 0
+
+
+def read_page(img: Image.Image) -> tuple[list[str], float, int]:
+    """(readings of the page, confidence, degrees it was turned: 0 or 180).
+
+    Every reading is the whole page's text. No single way of preparing a scan
+    reads every digit: each gets some right that the others miss, so the page
+    is read several ways and whoever maps the text sees them all."""
+    cleaned = _cleaned(img)
+    text, confidence = _read_block(cleaned[0])
+    turn = 0
+    if confidence < config.TURN_CHECK_THRESHOLD:
+        other = _cleaned(img.rotate(180))
+        turned = _read_block(other[0])
+        if turned[1] > confidence + 5:
+            cleaned, (text, confidence), turn = other, turned, 180
+    readings = [text] + [_read_block(page)[0] for page in cleaned[1:]]
+    if confidence < config.MARATHI_CHECK_THRESHOLD and "mar" in config.OCR_LANGUAGE and _in_marathi(cleaned[3]):
+        api = _get_api()
+        api.SetImage(Image.fromarray(cleaned[0]))
+        # A page in Marathi reads far better this way, so it comes first.
+        readings.insert(0, api.GetUTF8Text() or "")
+        confidence = max(confidence, api.MeanTextConf())
+    return [reading.strip() for reading in readings if reading.strip()], float(confidence), turn
+
+
+def _in_marathi(small: np.ndarray) -> bool:
+    """Whether a page is in Marathi, judged by its middle part. An English page
+    read as Marathi gives some Devanagari letters too, but not mostly."""
+    height = small.shape[0]
+    api = _get_api()
+    api.SetImage(Image.fromarray(small[height // 3: 2 * height // 3]))
+    text = api.GetUTF8Text() or ""
+    marathi = len(re.findall(r"[\u0900-\u097f]", text))
+    return marathi > len(re.findall(r"[A-Za-z]", text))
+
+
+def _cleaned(img: Image.Image) -> list[np.ndarray]:
+    """The page without its table rules, prepared in four ways."""
+    gray, binarized = _page_arrays(img)
+    clean = gray.copy()
+    clean[_rule_mask(binarized) > 0] = 255
+    # Long rules only: the usual mask can take the edge off digits touching a rule.
+    ink = cv2.bitwise_not(binarized)
+    long_rules = (cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, 90), np.uint8))
+                  | cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((90, 1), np.uint8)))
+    spared = gray.copy()
+    spared[long_rules > 0] = 255
+    smaller = [cv2.resize(clean, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) for scale in (0.7, 0.5)]
+    return [cv2.GaussianBlur(clean, (0, 0), 1.5), cv2.GaussianBlur(spared, (0, 0), 1.5), *smaller]
+
+
+def _read_block(page: np.ndarray) -> tuple[str, float]:
+    """English only: with `mar` loaded, table digits come back as Devanagari."""
+    api = _get_cell_api()
+    api.SetImage(Image.fromarray(page))
+    return api.GetUTF8Text() or "", float(api.MeanTextConf())
 
 
 def _extract_words(api: "tesserocr.PyTessBaseAPI") -> list[Word]:

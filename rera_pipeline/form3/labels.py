@@ -40,7 +40,8 @@ HEADER_FIELDS = {
 RERA_NUMBER_RE = re.compile(r"\bP[0-9]{11}\b")
 APPLIED_FOR_RE = _any("Applied For")
 AS_ON_RE = re.compile(
-    r"AS\s+ON\s+([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})", re.IGNORECASE
+    r"(?:AS\s+ON|Work\s+done\s+till)\s+([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4}"
+    r"|[0-9]{1,2}(?:st|nd|rd|th)?\s+[A-Z][a-z]+,?\s+[0-9]{4})", re.IGNORECASE
 )
 
 # --- header fallbacks: the compliance sentence --------------------------
@@ -106,67 +107,12 @@ SUBJECT_PROJECT_BARE_RE = re.compile(
 SUBJECT_PROJECT_QUOTED_RE = re.compile(
     r'Certificate of Financial Progress of\s*["“]([^"”]{2,70})["”]', re.IGNORECASE)
 
+DEVELOPED_BY_COMPANY_RE = re.compile(
+    r"developed by\s+((?:M/s\s+)?[A-Z][A-Za-z&' ]{2,60}?(?:Private Limited|Pvt\.? Ltd\.?|Limited|LLP))\b")
+TITLE_PROJECT_RE = re.compile(r"\(\s*FOR\s+PROJECT\s+([^)\n]{3,60}?)\s*\)", re.IGNORECASE)
+
 # --- cost table line items ----------------------------------------------
 # (key, display label, matching pattern)
-LAND_COST_LINES = [
-    ("land_value_asr", "Land value as per ASR / acquisition cost of land",
-     _any("Value of the land as ascertained", "Acquisition Cost of Land",
-          "Value of the land")),
-    ("premium_development_rights", "Premium for development rights / FSI",
-     _any("Premium payable to obtain", "Expenditure of Premium payable",
-          "Amount of Premium payable")),
-    ("tdr_acquisition", "Acquisition cost of TDR",
-     _any("Acquisition cost of TDR", "Acquisition of TDR", "cost of TDR")),
-    ("state_government_payable", "Amounts payable to State Government / authorities",
-     _any("payable to State Government", "paid to State Government",
-          "Amounts payable to State", "Amounts paid to State")),
-    ("land_premium_redevelopment", "Land premium for redevelopment (ASR)",
-     _any("Land Premium payable as per annual statement",
-          "Land Premium paid for redevelopment")),
-    ("rehab_clearance_cost", "Rehabilitation: land clearance / encumbrance cost",
-     _any("towrads clearance of land", "towards clearance of land",
-          "Cost towards clearance")),
-    ("rehab_asr_premium", "Rehabilitation: ASR linked premium / fees",
-     _any("ASR linked premium")),
-]
-
-DEVELOPMENT_COST_LINES = [
-    ("construction_engineer", "Construction cost certified by Engineer",
-     _any("Estimated Cost of Construction", "Construction cost incurred including site",
-          "cost incuured for construction", "cost incurred for construction")),
-    ("construction_books", "Construction cost as per books, verified by CA",
-     _any("Actual Cost of construction", "Actual Cost of constructionincurred",
-          "as per the books of accounts as verified")),
-    ("additional_items", "Additional items not in estimated cost",
-     _any("additional items not included")),
-    ("onsite_development", "On-site development expenditure (excl. construction)",
-     _any("On-site expenditure", "Expenditure for development for entire project",
-          "Estimated Expenditure for development")),
-    ("taxes_cess", "Taxes, cess, fees, charges, premiums payable to authorities",
-     _any("Payment of Taxes", "Estimated taxes", "Expenditure towards taxes",
-          "towards taxes ,cess", "taxes ,cess")),
-    ("finance_interest", "Interest / principal payable to banks, NBFCs, lenders",
-     _any("Interest payable to financial institutions",
-          "Principal sum and interest payable",
-          "Interest to Financial institutions")),
-]
-
-SUBTOTAL_LAND = _any("Sub-Total of LAND COST", "Sub- Total of Land Cost",
-                     "Sub-Total of Land Cost", "Subtotal of Land Cost")
-SUBTOTAL_DEVELOPMENT = _any("Sub-Total of Development Cost",
-                            "Sub-Total of Construction/ Development",
-                            "Sub-Total of Construction", "Sub- Total of Development")
-# The bracket after "Project" is optional because OCR drops the closing
-# paren ("Total Cost of the Project (Estimated 1,738,252,214"). The
-# Estimated/Actual word itself is what distinguishes the two, so it stays
-# required.
-TOTAL_ESTIMATED = re.compile(
-    r"Total\s+Cost\s+of\s+the\s+Project\s*\(?\s*Estimated"
-    r"|Total\s+Estimated\s+Cost", re.IGNORECASE)
-TOTAL_INCURRED = re.compile(
-    r"Total\s+Cost\s+of\s+the\s+Project\s*\(?\s*Actual"
-    r"|Total\s+Cost\s+Incurred", re.IGNORECASE)
-
 # --- progress / withdrawal summary --------------------------------------
 # Most specific first; each match consumes its row.
 SUMMARY_FIELDS = [
@@ -199,7 +145,7 @@ RECONCILIATION_FIELDS = [
     # amount 07 sales proceeds"), and the phrase is distinctive enough
     # within the reconciliation table on its own.
     ("estimated_unsold_proceeds", "Estimated sales proceeds from unsold apartments",
-     re.compile(r"sales\s+proceeds", re.IGNORECASE)),
+     re.compile(r"sales\s+proc[a-z]{3,5}\b", re.IGNORECASE)),
     ("estimated_total_receivables", "Estimated receivables of ongoing project",
      _any("Estimated receivables of ongoing project")),
 ]
@@ -212,11 +158,16 @@ BANK_FIELDS = [
 ]
 
 # --- CA sign-off ---------------------------------------------------------
-FRN_RE = re.compile(r"F\.?\s?R\.?\s?No\.?\s*[:\-]?\s*([0-9]{5,6}[A-Z]?)", re.IGNORECASE)
-MEMBERSHIP_RE = re.compile(r"M\.?\s?(?:No|Number)\.?\s*[:\-]?\s*([0-9]{5,7})", re.IGNORECASE)
-UDIN_RE = re.compile(r"UDIN\s*[:\-]?\s*([0-9A-Z]{15,22})", re.IGNORECASE)
+FRN_RE = re.compile(r"(?:F\.?\s?R\.?\s?No|\bFRN)\.?\s*[:\-]?\s*([0-9]{5,6}[A-Z]?)", re.IGNORECASE)
+MEMBERSHIP_RE = re.compile(r"(?:Membership\s+(?:No|Number)|M\.?\s?(?:No|Number))\.?\s*[:\-]?\s*([0-9]{5,7})", re.IGNORECASE)
+UDIN_RE = re.compile(r"UDIN(?:\s*No\.?)?\s*[:\-]?\s*([0-9A-Z]{15,22})", re.IGNORECASE)
 CA_FIRM_RE = re.compile(r"chartered\s+account", re.IGNORECASE)
 DATE_RE = re.compile(r"\b([0-9]{1,2}[./\-][0-9]{1,2}[./\-][0-9]{2,4})\b")
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"
+# A signing date in figures or in words ("September 30th, 2025").
+SIGN_DATE = (rf"(\b\d{{1,2}}[./\-]\d{{1,2}}[./\-]\d{{2,4}}\b"
+             rf"|\b{_MONTH}[ \t]+\d{{1,2}}(?:st|nd|rd|th)?,?[ \t]+\d{{4}}"
+             rf"|\b\d{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH},?[ \t]+\d{{4}})")
 PLACE_RE = re.compile(r"Place\s*[:\-]+\s*\.?\s*([A-Za-z]{3,20})", re.IGNORECASE)
 
 # --- section anchors ------------------------------------------------------
@@ -235,7 +186,8 @@ SECTION_ANCHORS = [
      _any("Unsold Inventory Valuation")),
     ("reconciliation", "Balance cost vs receivables (Table D)",
      _any("Table D", "Comparison between Balance Cost",
-          "ADDITIONAL INFORMATION FOR ONGOING PROJECT")),
+          "ADDITIONAL INFORMATION FOR ONGOING PROJECT",
+          "(ADDITIONAL INFORMATION", "Estimated Balance Cost to Complete")),
     ("bank_account", "Designated bank account details (Table E)",
      _any("Table E", "Designated Bank Account")),
     ("means_of_finance", "Means of finance (Table F)",
@@ -252,10 +204,17 @@ DEPOSIT_RULE_RE = re.compile(r"(70|100)\s*%")
 TABLE_B_HEADING = _any("Table B", "Actual Cost Incurred on the Project")
 TABLE_C_HEADING = re.compile(
     r"Table\s+C|Annexure\s*-?\s*A\b"
+    # "Sold Inventory" alone on its line: it often reads when "Table C" does not.
+    r"|^\W*Sold\s+(?:Inventory|Units?)\W*$"
     r"|Statement\s+(?:of|for)\s+[Cc]alculation\s+of\s+Receivables", re.IGNORECASE)
-READY_RECKONER_SECTION = _any("Unsold Inventory Valuation")
+# Either the full title anywhere, or "Unsold Inventory" alone on its line, or a
+# "calculation of Unsold Inventory" title ("Inv\w+": OCR misspells the word).
+READY_RECKONER_SECTION = re.compile(
+    r"Unsold\s+Inventory\s+Valuation|^\W*Unsold\s+(?:Inventory|Units?)\W*$"
+    r"|calculation\s+of\s+Unsold\s+Inv\w+", re.IGNORECASE)
 TABLE_D_HEADING = _any("Table D", "Comparison between Balance Cost",
-                       "ADDITIONAL INFORMATION FOR ONGOING PROJECT")
+                       "ADDITIONAL INFORMATION FOR ONGOING PROJECT",
+                       "Estimated Balance Cost to Complete")
 
 # Lines that merely name the certificate rather than the firm — these
 # must not be mistaken for the CA firm's name.

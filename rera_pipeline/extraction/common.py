@@ -1,6 +1,8 @@
 """Fields common to every RERA document type: identity, type, authority."""
 from __future__ import annotations
 
+import re
+
 from typing import Optional
 
 from .types import ExtractedField, ExtractionWarning, PageRecord
@@ -61,19 +63,27 @@ def classify_document_type(
     priority order made that beat its own heading. Headings sit at the
     top, so the earliest occurrence is the far better signal.
     """
+    # Compare letters and digits only: OCR varies the spacing and
+    # punctuation of headings ("FORM- 3", a doubled apostrophe).
+    def squash(text: str) -> str:
+        return re.sub(r"[\s\-'’‘\"“”.]", "", text.upper())
+
     candidates = []
     for doc_type, phrases in _TYPE_KEYWORDS:
         for page in pages:
-            upper = page.text.upper()
+            squashed = squash(page.text)
             for phrase in phrases:
-                idx = upper.find(phrase.upper())
+                idx = squashed.find(squash(phrase))
                 if idx != -1:
                     candidates.append((page.page_number, idx, doc_type, phrase, page))
 
     if candidates:
         page_number, idx, doc_type, phrase, page = min(candidates, key=lambda c: (c[0], c[1]))
         others = {c[2] for c in candidates} - {doc_type}
-        snippet = page.text[max(0, idx - 20): idx + len(phrase) + 20].replace("\n", " ")
+        # `idx` counts squashed characters; map it back for the snippet.
+        kept = [i for i, ch in enumerate(page.text) if squash(ch)]
+        start = kept[idx] if idx < len(kept) else 0
+        snippet = page.text[max(0, start - 20): start + len(phrase) + 20].replace("\n", " ")
         field = ExtractedField(
             field_name="common.document_type",
             value=doc_type,

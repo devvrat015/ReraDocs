@@ -18,10 +18,14 @@ references removes that whole class of mistake.
 """
 from __future__ import annotations
 
+import re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
-from .schema import Check, Form3Analysis, Value
+from .cost_tables import DEVELOPMENT_KEYS, LAND_KEYS
+from .schema import Check, Form3Analysis, UnitRow, Value
+from .unit_tables import near_common_area
 
 # Printed percentages are rounded, so the completion-ratio check allows
 # the rounding interval implied by the shown precision rather than an
@@ -57,7 +61,15 @@ def run_checks(analysis: Form3Analysis) -> list[Check]:
     checks.append(_check_completion_ratio(analysis))
     checks.append(_check_receivables_against_reconciliation(analysis))
     checks.append(_check_total_receivables(analysis))
+    checks.append(_check_bank_balance(analysis))
     checks.append(_check_unit_rows_internally(analysis))
+    for basis in ("estimated", "incurred"):
+        checks.append(_check_cost_items(analysis, basis, "land"))
+        checks.append(_check_cost_items(analysis, basis, "development"))
+    checks += _check_flat_list(analysis, sold=True)
+    checks += _check_flat_list(analysis, sold=False)
+    _mark_rows(analysis.sold_rows, sold=True)
+    _mark_rows(analysis.unsold_rows, sold=False)
     return [c for c in checks if c is not None]
 
 
@@ -86,9 +98,12 @@ def _check_cost_sum(analysis: Form3Analysis, basis: str) -> Check:
                f"{expected} (difference {delta}). {CAUSE_NOTE}")
     check = Check(
         rule=rule, description=description,
-        status="passed" if delta == 0 else "failed",
+        # Up to two rupees is rounding: the sub-totals and the total are each
+        # rounded on their own.
+        status="passed" if abs(delta) <= 2 else "failed",
         expected=str(expected), observed=str(total_dec), delta=str(delta),
-        message="Reconciles exactly." if delta == 0 else message,
+        message=("Reconciles exactly." if delta == 0 else
+                 "Reconciles, allowing for rounding." if abs(delta) <= 2 else message),
     )
     return _flag_if_failed(check, message, land, development, total)
 
@@ -109,7 +124,7 @@ def _check_net_withdrawal(analysis: Form3Analysis) -> Check:
                f"(difference {delta}). {CAUSE_NOTE}")
     check = Check(
         rule=rule, description=description,
-        status="passed" if delta == 0 else "failed",
+        status="passed" if abs(delta) <= 1 else "failed",
         expected=str(expected), observed=str(net_dec), delta=str(delta),
         message="Reconciles exactly." if delta == 0 else message,
     )
@@ -162,13 +177,13 @@ def _check_receivables_against_reconciliation(analysis: Form3Analysis) -> Check:
     # our own incomplete capture, so it is inconclusive unless the
     # total came from the table's own printed TOTAL row.
     if analysis.sold_totals_source == "row_sum" and abs(delta) > abs(cited) * Decimal("0.01"):
+        # The document's figure is not in doubt here, so it is not flagged.
         return Check(
-            rule=rule, description=description, status="inconclusive",
+            rule=rule, description=description, status="failed",
             expected=str(cited), observed=str(summed), delta=str(delta),
-            message=(f"Compares a sum of the {len(analysis.sold_rows)} unit rows that "
-                     "were read against the document's own figure; the table's printed "
-                     "TOTAL row was not captured, so a difference here most likely "
-                     "means rows were missed, not that the document disagrees."),
+            message=(f"The {len(analysis.sold_rows)} sold rows read do not add up to the "
+                     "document's own balance figure: rows were missed or misread. Use "
+                     "the document's figure, not the list."),
         )
 
     close = abs(delta) <= (abs(cited) * Decimal("0.01"))
@@ -253,8 +268,162 @@ def _check_total_receivables(analysis: Form3Analysis) -> Check:
     message = f"Printed total receivables differs from sold + unsold by {delta}."
     check = Check(
         rule=rule, description=description,
-        status="passed" if delta == 0 else "failed",
+        status="passed" if abs(delta) <= 1 else "failed",
         expected=str(expected), observed=str(total_dec), delta=str(delta),
         message="Reconciles exactly." if delta == 0 else message,
     )
     return _flag_if_failed(check, message, sold, unsold, total)
+
+
+def _check_bank_balance(analysis: Form3Analysis) -> Optional[Check]:
+    if len(analysis.bank_accounts) != 1:
+        return None
+    values = analysis.bank_deposits, analysis.bank_withdrawals, analysis.bank_closing_balance
+    deposits, withdrawals, closing = map(_value_dec, values)
+    if None in (deposits, withdrawals, closing):
+        return None
+    expected = (_dec(analysis.bank_accounts[0].get("opening")) or Decimal(0)) + deposits - withdrawals
+    delta = closing - expected
+    message = (f"The closing balance reads {closing}, but opening + deposits - withdrawals gives {expected} "
+               f"(difference {delta}). {CAUSE_NOTE}")
+    ok = abs(delta) <= 2
+    check = Check(rule="bank_account_adds_up", status="passed" if ok else "failed",
+                  description="Bank account: opening + deposits - withdrawals = closing balance",
+                  expected=str(expected), observed=str(closing), delta=str(delta),
+                  message="Adds up." if ok else message)
+    return _flag_if_failed(check, message, *values)
+
+
+def _check_cost_items(analysis: Form3Analysis, basis: str, group: str) -> Check:
+    """The items of a cost table should add up to the sub-total under them."""
+    rule = f"{group}_items_equal_subtotal_{basis}"
+    description = f"Items of {group} cost add up to their sub-total ({basis})"
+    # An earlier check may have marked a figure doubtful; it still has to add up here.
+    _value_dec = lambda value: _dec(value.amount)
+    lines = {line.key: getattr(line, basis) for line in analysis.cost_lines}
+    subtotal = getattr(getattr(analysis, f"subtotal_{group}"), basis)
+    keys = list(LAND_KEYS if group == "land" else DEVELOPMENT_KEYS)
+    if group == "development":
+        # Incurred tables list construction up to three ways; one of them counts.
+        read = [k for k in ("construction_engineer", "construction_books")
+                if k in lines and _value_dec(lines[k]) is not None]
+        chosen = ["construction_engineer"]
+        if basis == "incurred" and read:
+            permitted = lines.get("construction_permitted")
+            chosen = (["construction_permitted"] if permitted and _value_dec(permitted) is not None
+                      else [min(read, key=lambda k: _value_dec(lines[k]))])
+        keys = chosen + [k for k in keys if not k.startswith("construction")]
+    values = [lines[k] for k in keys if k in lines and _value_dec(lines[k]) is not None]
+    printed = _value_dec(subtotal)
+    if printed is None or not values:
+        return Check(rule=rule, description=description, status="inconclusive",
+                     message="The sub-total or its items were not read.")
+    summed = sum(_value_dec(v) for v in values)
+    delta = printed - summed
+    message = (f"The items read add up to {summed} but the sub-total reads {printed}: "
+               "an item or the sub-total was missed or misread.")
+    check = Check(
+        rule=rule, description=description, status="passed" if abs(delta) <= 2 else "failed",
+        expected=str(summed), observed=str(printed), delta=str(delta),
+        message="Adds up." if abs(delta) <= 2 else message,
+    )
+    return _flag_if_failed(check, message, subtotal, *values)
+
+
+def _check_flat_list(analysis: Form3Analysis, sold: bool) -> list[Check]:
+    """Is the flat list complete and right? Compare it with what the document
+    states itself: the table's TOTAL row, or else the reconciliation table."""
+    name = "sold" if sold else "unsold"
+    rows = analysis.sold_rows if sold else analysis.unsold_rows
+    cited = _value_dec(analysis.balance_receivables_sold if sold else analysis.estimated_unsold_proceeds)
+    printed = analysis.sold_totals if sold else analysis.unsold_totals
+    if sold and analysis.sold_totals_source != "printed":
+        printed = UnitRow(granularity="aggregate")
+
+    if not rows:
+        if cited or _dec(printed.carpet_area):
+            return [Check(rule=f"{name}_list_read", status="failed",
+                          description=f"The {name} flat list was read",
+                          message=f"The document reports {name} flats but none were read from the list.")]
+        return []
+
+    fields = ((("carpet_area", "carpet area"), ("consideration", "sale price"),
+               ("received", "amount received"), ("balance", "balance")) if sold else
+              (("carpet_area", "carpet area"), ("ready_reckoner_valuation", "value")))
+    checks, compared = [], 0
+    for field, label in fields:
+        expected = _dec(getattr(printed, field))
+        if expected is None and field in ("balance", "ready_reckoner_valuation"):
+            expected = cited
+        if expected is None:
+            continue
+        compared += 1
+        summed = sum((_dec(getattr(row, field)) or Decimal(0) for row in rows), Decimal(0))
+        # Each printed row is itself rounded, so allow a unit of rounding per row.
+        slack = Decimal("0.005" if field == "carpet_area" else "1") * len(rows) + Decimal("0.01")
+        delta = summed - expected
+        checks.append(Check(
+            rule=f"{name}_rows_{field}_total",
+            description=f"{name.capitalize()} flats: {label} adds up to the document's total",
+            status="passed" if abs(delta) <= slack else "failed",
+            expected=str(expected), observed=str(summed), delta=str(delta),
+            message=("Adds up." if abs(delta) <= slack else
+                     f"The rows read do not add up to the document's own {label} total."),
+        ))
+    if not compared:
+        checks.append(Check(
+            rule=f"{name}_rows_total", status="inconclusive",
+            description=f"{name.capitalize()} flats add up to the document's total",
+            message="No total was read from the document, so this list is not verified."))
+
+    unnamed = sum(not row.unit_number for row in rows)
+    if len(rows) > 10 and unnamed > 0.1 * len(rows):
+        checks.append(Check(
+            rule=f"{name}_flat_numbers", status="failed",
+            description=f"{name.capitalize()} flats carry their flat numbers",
+            expected=str(len(rows)), observed=str(len(rows) - unnamed),
+            message=f"{unnamed} of {len(rows)} rows have no flat number."))
+    return checks
+
+
+def _shape_of(unit: str) -> str:
+    return re.sub(r"[A-Z]+", "A", re.sub(r"[0-9]+", "9", unit.upper().replace(" ", "")))
+
+
+def _mark_rows(rows: list[UnitRow], sold: bool) -> None:
+    """Note on each doubtful row what is wrong with it."""
+    shapes = Counter(_shape_of(r.unit_number) for r in rows if r.unit_number)
+    rare = max(2, 0.05 * sum(shapes.values()))
+    seen = Counter(r.unit_number for r in rows if r.unit_number)
+    # A page whose table has no area column is not missing areas.
+    pages = Counter(r.page for r in rows)
+    with_area = Counter(r.page for r in rows if r.carpet_area)
+    odd_areas = near_common_area([r.carpet_area for r in rows])
+    main = "consideration" if sold else "ready_reckoner_valuation"
+    worth = sorted(float(getattr(r, main)) for r in rows if getattr(r, main))
+    typical = worth[len(worth) // 2] if len(worth) >= 10 else None
+    for row in rows:
+        if row.granularity != "unit":
+            continue
+        reasons = ["the OCR readings disagree on a figure"] if row.raw_cells[-1:] == ["?"] else []
+        if row.unit_number and len(rows) > 10:
+            if shapes[_shape_of(row.unit_number)] < rare:
+                reasons.append("flat number looks different from the others")
+            elif seen[row.unit_number] > 1 and not row.wing:
+                reasons.append("flat number appears twice")
+        if not row.carpet_area and with_area[row.page] >= 0.5 * pages[row.page]:
+            reasons.append("no area")
+        if row.carpet_area in odd_areas:
+            reasons.append("area is one digit off a common one")
+        if sold:
+            price, received, balance = (_dec(v) for v in (row.consideration, row.received, row.balance))
+            if price is None:
+                reasons.append("no sale price")
+            elif abs(price - (received or 0) - (balance or 0)) > 2:
+                reasons.append("price is not received plus balance")
+        elif row.ready_reckoner_valuation is None:
+            reasons.append("no value")
+        value = getattr(row, main)
+        if typical and value and not typical / 4 <= float(value) <= 4 * typical:
+            reasons.append("amount is far from the others")
+        row.check = "; ".join(reasons) or None

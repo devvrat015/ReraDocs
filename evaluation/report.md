@@ -335,6 +335,193 @@ their count rather than averaged away.
   most likely source of new surprises — twice in this exercise, looking
   at an unexamined page changed the conclusions.
 
+## Grounded chatbot (DEV-28)
+
+Three-stage design (`rera_pipeline/chatbot/`): retrieval (Stage 1, no
+LLM) matches a question against the known projects/fields and fetches
+only the matching structured subset; computation + reliability gate
+(Stage 2, no LLM) does any arithmetic in plain Python and refuses to
+proceed if the underlying field's status/confidence isn't trustworthy;
+phrasing (Stage 3) is the only LLM call, constrained to a narrow
+schema (`PhrasedAnswer`) so the model can only restate already-correct
+facts, never introduce a number of its own.
+
+**Verified against real data, not fixtures.** Stage 1 was run against
+all 8 real projects in `data/rera.db` — correctly matched fields and
+projects for direct questions, correctly returned `in_scope=False` for
+an out-of-domain question ("What is the weather today?"), and
+correctly returned no data for a project (Rohan Ekam Phase 1) whose
+only two stored documents are a deviation report and a commencement
+certificate, not a Form 3. Stage 2's reliability gate was verified to
+actually gate: in a live "highest total estimated cost" comparison
+across all 8 projects, 24K Atria's cost line had `status="found"` but
+confidence 0.13 (below the 0.5 threshold) and was correctly excluded
+from the comparison and named in `qualifications`, rather than being
+silently trusted because its status looked fine.
+
+**Stage 3 was verified against a real, live Groq API call** (free
+tier, `groq/openai/gpt-oss-20b`), not mocked: asking for Ganga Asmi's
+total cost incurred returned an answer correctly grounded in the one
+fetched fact (value, page 4, confidence 0.95, snapshot 31.03.2024),
+with a logged `model_calls` row showing real token counts (517 input /
+405 output / 0 cached) and latency (3735 ms) — the usage-logging
+requirement is confirmed working end to end, not just written and
+untested.
+
+**Two real bugs found and fixed while getting Stage 3 working** (both
+environment/integration issues, not logic bugs):
+- `litellm`'s tool-calling code path (which `instructor`'s default
+  structured-output mode uses) unconditionally imports the `mcp`
+  package even when MCP isn't used at all, so every call failed with
+  `ModuleNotFoundError: No module named 'mcp'` until it was installed
+  and pinned in `requirements.txt`.
+- Groq retired the `llama-3.3-70b-versatile` model name referenced in
+  early testing; `litellm.model_list` was used to find a model Groq
+  currently actually serves (`openai/gpt-oss-20b`).
+
+**Known limitation found during live testing — fixed.** `match_field()`
+originally returned on the *first* phrase it recognized in a question.
+A multi-part question naming several fields at once (e.g. "...estimated
+total cost, actual total cost, eligible withdrawal, amount withdrawn
+and remaining/net amount") was silently reduced to whichever single
+field matched first — the chatbot answered that one field and said
+nothing about the rest, with no qualification that the other parts of
+the question went unaddressed. Fixed by adding `match_all_fields()`,
+which finds every distinct field a question names; `retrieve()` now
+routes any question naming more than one distinct field to
+`out_of_scope`, naming all the fields it found and asking for one at a
+time, rather than silently guessing which one the user meant.
+Reproduced against the exact question above (live, through
+`POST /api/chat`) — now correctly returns `out_of_scope` naming all six
+fields found, instead of silently answering only one.
+
+**Scope boundary vs. the full Phase 1 question set
+(`D:\reraDocs\...\questions.md`).** That question set spans 29
+questions across document classification, Form 3 financials, inventory
+extraction, deviation reports, and cross-document reasoning — the full
+original Phase 1 evaluation brief, not DEV-28's ask. DEV-28 scoped this
+chatbot to Form 3 only, and that's what was built: it queries
+`form3_analyses` exclusively. Concretely, against that question set:
+- **Out of scope, won't answer:** document classification (Q1-6),
+  inventory extraction (Q19-22), deviation report content (Q23-25),
+  and the cross-document/meta questions (Q26-29) — none of these touch
+  `form3_analyses`, so the chatbot correctly returns `out_of_scope` for
+  all of them, even though rule-based extraction already ran for some
+  of this (see below) and put real values in the `fields` table the
+  chatbot never queries.
+- **Nominally in scope but not really answerable as asked:** several
+  of the Form 3 questions (Q9, Q12, Q15-18) are meta/analytical —
+  "compare all seven Form 3 layouts," "rank documents by extraction
+  route," "compare field accuracy, latency and token consumption
+  across documents" — not single-fact lookups. The 3-stage
+  retrieve→compute→phrase design answers one field (or one
+  highest/lowest comparison) at a time; it was not built to answer
+  open-ended analytical questions about the corpus, and extending it to
+  do so was explicitly deferred rather than attempted.
+- **In scope and answerable today:** direct single-field lookups and
+  cross-project highest/lowest comparisons over the ~30 Form 3 fields
+  this chatbot knows (Q7-8, Q10-11, Q13-14 to the extent they resolve
+  to one field per question, per the multi-field fix above).
+- **Extraction already exists but isn't wired to the chatbot:**
+  `rera_pipeline/extraction/{certificate,inventory,legal,common}.py`
+  already ran rule-based extraction on every document, including the
+  non-Form3 ones, and stored results in the generic `fields` table —
+  e.g. `common.document_type` is already classified per document
+  (`'commencement_certificate'`, `'inventory_disclosure'`,
+  `'occupancy_certificate'`, `'deviation_report'`, `'form_3'`), and
+  `certificate.number`, `inventory.disclosure_date`, and
+  `legal.deviation_row` are already extracted. This data could answer
+  parts of Q1-6/19-25 cheaply since the extraction work is already
+  done — but wiring the chatbot's retrieval to also read the `fields`
+  table was explicitly deferred as a scope decision, not attempted or
+  partially built.
+
+**Real bugs found and fixed while testing against `questions_form3.md`
+(the actual DEV-28 acceptance question set, distinct from the broader
+`questions.md`), none fabricated, all reproduced against the real
+database or a real LLM call before being called fixed:**
+
+- **Data-integrity bug in `upsert_document` (storage.py), not a
+  chatbot bug.** Re-uploading a document without the optional
+  project_id/project_name fields silently overwrote previously-correct
+  project linkage with `NULL` on conflict, because the `ON CONFLICT`
+  clause did a plain overwrite instead of preserving existing values. Found
+  because Portia's Form 3 (and one of Ganga Asmi's two documents) had been
+  re-uploaded through the new Studio UI without those optional fields
+  filled in, which made `list_projects()` drop them entirely — Portia
+  then correctly but misleadingly looked "unknown" to the chatbot and
+  every Portia question returned `out_of_scope`, even though the
+  document's own extracted text still correctly said `PORTIA` /
+  `P52100027644`. Fixed with `COALESCE(excluded.project_id,
+  documents.project_id)` (and the same for `project_name`,
+  `manifest_type_hint`) so a re-upload only *adds* project info, never
+  erases it; the 3 already-corrupted rows were repaired directly.
+- **Most of `questions_form3.md` never names a project at all** — it
+  assumes one Form 3 document is already "the" one under discussion
+  ("Who is the promoter?", not "...of Portia?"). The chatbot was
+  originally always project-name-matching per question, with no notion
+  of a standing context, so every such question returned
+  `out_of_scope` by design, not by bug — just the wrong design for how
+  this test set is actually meant to be used. Fixed by adding an
+  optional `project_id` ("current project") to `POST /api/chat` and
+  `retrieve()`: used only as a fallback when the question names no
+  project itself (a project named directly in the text still takes
+  precedence, and a comparison question ignores it — it intentionally
+  spans every project). Added a "current project" selector to the
+  Studio UI that sets this on every request. Verified live, all three
+  precedence cases, before and after the change.
+- **A false-positive multi-field detection**, introduced by the
+  multi-field fix itself: "What is the CA firm's FRN?" matched both
+  "ca firm" and "frn" and was wrongly flagged as a multi-field
+  question. Fixed by suppressing a phrase match when it's used
+  possessively (`"<phrase>'s"` immediately follows) — the possessive
+  phrase is a modifier naming the real subject, not a second thing
+  being asked.
+- **A wrong-field misclassification, worse than a non-match:** "How
+  much of the estimated cost relates to land?" confidently matched
+  "estimated cost" → Total Project Cost, silently ignoring that the
+  question named a specific sub-category (land). Fixed by suppressing
+  the generic cost phrases ("total cost", "estimated cost", etc.)
+  whenever a specific category word (land/development/construction) is
+  also present in the question — the question then either resolves via
+  a more specific phrase or correctly finds no match at all, rather
+  than a wrong one.
+- **A temporal-reference false match:** "...as of the reporting date"
+  (a very common qualifier throughout `questions_form3.md`) matched
+  "reporting date" as if the date itself were being asked for. Fixed by
+  suppressing a date-phrase match when immediately preceded by
+  `"as of (the)?"`.
+- **Several exact-wording coverage gaps** in `FIELD_SYNONYMS` found by
+  testing the literal question text, not guessed: "total **estimated
+  project** cost" and "**project** cost incurred" (extra word breaking
+  the old substring match), "already **been** withdrawn" and "could
+  still be withdrawn" (different phrasing for amount_withdrawn /
+  net_withdrawable than any existing synonym), "as-of date" (Q1's exact
+  wording for the reporting date), "eligible **to be** withdrawn" for
+  gross_withdrawable. Added as literal synonyms after confirming each
+  one previously returned no match (or, in the land-cost case, a wrong
+  one).
+- **A literal `None` leaking into a phrased answer.** When a citation's
+  `snapshot_date` is genuinely absent (not extracted from the
+  document), the prompt-building code in `respond.py` embedded Python's
+  literal `None` into the prompt text, and the model dutifully repeated
+  it back as "snapshot None." Fixed by substituting "not stated in this
+  document" before the value ever reaches the prompt. Reproduced live
+  (Portia's promoter, which has no extracted reporting date) both before
+  and after the fix.
+
+All of the above were found by testing the exact question wording from
+`questions_form3.md` against the real database and, for the LLM-leak
+bug, a real Groq call — not written speculatively. After these fixes,
+all 14 questions tested from the "project and filing details" / "cost
+and expenditure" / "withdrawal reconciliation" sections (Q1, 3-5, 7, 8,
+11-14, 19-21) resolve to the correct field. Not yet tested against the
+rest of `questions_form3.md`: the ratio/percentage questions (Q9, 10,
+22, etc.), the sold/unsold unit-row questions (Q25-50), and the
+multi-snapshot questions (Q51-61) — these require the medium/large-effort
+work already described above (derived ratios, per-unit retrieval,
+multi-snapshot comparison), none of which has been started.
+
 ## What this PoC demonstrates end to end
 
 PDF + manifest ingestion (hash/size/page-count validation against the

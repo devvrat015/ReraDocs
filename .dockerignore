@@ -1,0 +1,7 @@
+# Documents, keys and local notes never go into the server image.
+*
+!requirements.txt
+!rera_pipeline
+!web
+**/__pycache__
+**/*.pyc
