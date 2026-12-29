@@ -1,5 +1,5 @@
 # Server build of the Form 3 studio. Needs APP_PASSWORD set on the host and,
-# to keep uploaded documents across restarts, a disk mounted at /data.
+# to keep uploaded documents across restarts, BLOB_READ_WRITE_TOKEN (Vercel Blob).
 FROM node:22-slim AS codex
 RUN npm install -g @openai/codex@0.179.0
 
@@ -16,8 +16,8 @@ RUN mkdir /tessdata && cd /tessdata \
        done
 
 # The Codex CLI writes the chatbot's answers, signed in with a ChatGPT login.
-# The login is never part of this image: sign in on the server with
-# `codex login --device-auth`. It is kept on the /data disk.
+# The login is never part of this image: the host passes it as the secret
+# CODEX_AUTH_JSON, and it is written to a private file at start.
 COPY --from=codex /usr/local/bin/node /usr/local/bin/node
 COPY --from=codex /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex && codex --version
@@ -32,7 +32,7 @@ RUN grep -vE '^(opencv-python|tessdata)' requirements.txt > server-requirements.
 COPY rera_pipeline rera_pipeline
 COPY web web
 
-ENV TESSDATA_PREFIX=/tessdata RERA_DATA_ROOT=/data CODEX_HOME=/data/codex PYTHONUNBUFFERED=1
+ENV TESSDATA_PREFIX=/tessdata RERA_DATA_ROOT=/tmp/data CODEX_HOME=/tmp/data/codex SINGLE_DOCUMENT=1 PORT=80 PYTHONUNBUFFERED=1
 
 # Refuses to start without a password, so the documents are never left open.
-CMD ["sh", "-c", "test -n \"$APP_PASSWORD\" || { echo 'Set APP_PASSWORD first.'; exit 1; }; mkdir -p \"$CODEX_HOME\"; exec uvicorn web.app:app --host 0.0.0.0 --port ${PORT:-10000}"]
+CMD ["sh", "-c", "test -n \"$APP_PASSWORD\" || { echo 'Set APP_PASSWORD first.'; exit 1; }; umask 077; mkdir -p \"$CODEX_HOME\"; if [ -n \"$CODEX_AUTH_JSON\" ]; then printf %s \"$CODEX_AUTH_JSON\" > \"$CODEX_HOME/auth.json\"; unset CODEX_AUTH_JSON; fi; exec uvicorn web.app:app --host 0.0.0.0 --port ${PORT:-10000}"]

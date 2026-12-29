@@ -19,16 +19,19 @@ thread instead of running it on the event loop.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -38,6 +41,7 @@ from rera_pipeline.chatbot import answer_question, timeline
 from rera_pipeline.form3.api_schema import rebuild_analysis, serialize_form3_analysis
 from rera_pipeline.ingestion import ManifestEntry, load_manifest
 from rera_pipeline.pipeline import run_pipeline
+from web import shared_store
 
 router = APIRouter(prefix="/api")
 
@@ -76,12 +80,32 @@ _jobs: dict[str, dict] = {}
 _reading = threading.Lock()
 
 
-def _process(dest: Path, manifest_entries: dict[str, ManifestEntry], progress=lambda message: None) -> tuple[dict, int]:
+def _process(dest: Path, manifest_entries: dict[str, ManifestEntry], progress=lambda message: None,
+             job_id: Optional[str] = None) -> tuple[dict, int]:
     """(answer, HTTP status) for one saved PDF."""
-    with storage.connect() as conn:
+    if not shared_store.TOKEN:
+        return _read(dest, manifest_entries, progress, None)
+    # Read into a database of its own: the saved forms stay as they are, and
+    # visible to everyone, until this one is ready.
+    with tempfile.TemporaryDirectory(dir=config.DATA_ROOT) as folder:
+        own = Path(folder) / "reading.db"
+        storage.init_db(own)
+        answer, status = _read(dest, manifest_entries, progress, own)
+        if answer["status"] == "succeeded" and not answer["has_form3_analysis"]:
+            # Nothing to show for it, and it must not replace a good reading.
+            return {"status": "failed", "error": f"No data was read, so nothing was saved. {answer['analysis_error']}"}, 422
+        if answer["status"] == "succeeded":
+            progress("Saving")
+            shared_store.add(own, answer, job_id or uuid.uuid4().hex)
+        return answer, status
+
+
+def _read(dest: Path, manifest_entries: dict[str, ManifestEntry], progress, db: Optional[Path]) -> tuple[dict, int]:
+    with storage.connect(db) as conn:
         result = run_pipeline(dest, manifest_entries, conn=conn, progress=progress)
         if result.status != "succeeded":
             return {"status": "failed", "error": result.error}, 422
+        _name_project_by_file(conn, result.document.id, dest.name)
         document = storage.get_document(conn, result.document.id)
         analysed = storage.get_form3_analysis(conn, result.run_id) is not None
         problems = [w["message"] for w in storage.warnings_for_run(conn, result.run_id)
@@ -100,6 +124,15 @@ def _process(dest: Path, manifest_entries: dict[str, ManifestEntry], progress=la
     }, 201
 
 
+def _name_project_by_file(conn, document_id: str, filename: str) -> None:
+    """A project's first Form 3 can be filed before it has a MahaRERA number.
+    The number in the file name then puts it with the project's other forms."""
+    number = re.search(r"P\d{11}", filename)
+    own = storage.get_document(conn, document_id)["project_id"] or ""
+    if number and not re.fullmatch(r"P\d{11}", own):
+        conn.execute("UPDATE documents SET project_id=? WHERE id=?", (number[0], document_id))
+
+
 def _run_job(job: dict, dest: Path, manifest_entries: dict[str, ManifestEntry]) -> None:
     try:
         answer, _ = _process(dest, manifest_entries, lambda message: job.update(progress=message))
@@ -110,9 +143,45 @@ def _run_job(job: dict, dest: Path, manifest_entries: dict[str, ManifestEntry]) 
         _reading.release()
 
 
+def _run_saved_job(job: dict, dest: Path, manifest_entries: dict[str, ManifestEntry]) -> None:
+    try:
+        answer, _ = _process(dest, manifest_entries, lambda message: job.update(progress=message), job["job_id"])
+        job.update(answer)
+    except Exception as exc:
+        job.update(status="failed", error=str(exc))
+    finally:
+        _reading.release()
+
+
+def _follow(job: dict):
+    """One line of progress every few seconds, so the connection stays open."""
+    started = time.monotonic()
+    while True:
+        now = dict(job)
+        yield json.dumps(now) + "\n"
+        if now["status"] != "running":
+            return
+        if time.monotonic() - started > 285:
+            # The host ends a request at 300 s. The reading itself goes on, and
+            # the page asks for it at /form3/jobs/{id} from here.
+            return
+        for _ in range(6):
+            time.sleep(0.5)
+            if job["status"] != "running":
+                break
+
+
+def _saved_answer(job_id: str) -> Optional[dict]:
+    with storage.connect() as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='upload_answers'").fetchone():
+            return None
+        row = conn.execute("SELECT answer FROM upload_answers WHERE job_id=?", (job_id,)).fetchone()
+    return {"job_id": job_id, **json.loads(row[0])} if row else None
+
+
 @router.get("/form3/jobs/{job_id}")
 def get_job(job_id: str):
-    job = _jobs.get(job_id)
+    job = _jobs.get(job_id) or _saved_answer(job_id)
     return dict(job) if job else _error("No such upload; the server may have restarted.")
 
 
@@ -126,6 +195,8 @@ def upload_form3(
     project_name: Optional[str] = Form(None),
     document_type_hint: Optional[str] = Form(None),
     background: bool = Form(False),
+    stream: bool = Form(False),
+    upload_id: Optional[str] = Form(None),
 ):
     """Upload and process one Form 3 (or any supported) PDF.
 
@@ -150,6 +221,14 @@ def upload_form3(
     handed_over = False
     try:
         dest, manifest_entries = _receive(file, manifest, project_id, project_name, document_type_hint)
+        if stream:
+            job = {"job_id": upload_id or uuid.uuid4().hex, "status": "running", "progress": "Starting"}
+            _jobs.clear()
+            _jobs[job["job_id"]] = job
+            threading.Thread(target=_run_saved_job, args=(job, dest, manifest_entries), daemon=True).start()
+            handed_over = True
+            return StreamingResponse(_follow(job), media_type="application/x-ndjson",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
         if background:
             job = {"job_id": uuid.uuid4().hex, "status": "running", "progress": "Starting"}
             _jobs.clear()   # only the current upload matters
@@ -167,8 +246,9 @@ def upload_form3(
 def _receive(file, manifest, project_id, project_name, document_type_hint) -> tuple[Path, dict[str, ManifestEntry]]:
     """Save the upload and what the caller says about it."""
     if config.SINGLE_DOCUMENT:
-        with storage.connect() as conn:
-            storage.clear_documents(conn)
+        if not shared_store.TOKEN:   # with online storage every form is kept
+            with storage.connect() as conn:
+                storage.clear_documents(conn)
         for old in config.UPLOADS_DIR.iterdir():
             if old.is_file():
                 old.unlink()

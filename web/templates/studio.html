@@ -343,7 +343,9 @@ async function uploadFile() {
   }
   const form = new FormData();
   form.append("file", fileInput.files[0]);
-  form.append("background", "true");
+  const uploadId = crypto.randomUUID();
+  form.append("stream", "true");
+  form.append("upload_id", uploadId);
   const projectId = document.getElementById("projectId").value.trim();
   const projectName = document.getElementById("projectName").value.trim();
   const docTypeHint = document.getElementById("docTypeHint").value.trim();
@@ -355,23 +357,49 @@ async function uploadFile() {
   statusEl.innerHTML = '<span class="spinner"></span>Uploading…';
 
   try {
-    const res = await fetch(`${API}/form3`, { method: "POST", body: form });
-    let data = await res.json();
     const started = Date.now();
-    let misses = 0;
-    while (data.status === "running") {
+    let data = { status: "running" };
+    const show = () => {
       const passed = Math.round((Date.now() - started) / 1000);
-      statusEl.innerHTML = `<span class="spinner"></span>${escapeHtml(data.progress || "Starting")} · ` +
-        `${Math.floor(passed / 60)} min ${passed % 60} s. A certificate takes a few minutes.`;
-      await new Promise(done => setTimeout(done, 2000));
+      statusEl.innerHTML = `<span class="spinner"></span>${escapeHtml(data.progress || "Uploading")} · ` +
+        `${Math.floor(passed / 60)} min ${passed % 60} s. A certificate takes a few minutes. Keep this page open.`;
+    };
+    const clock = setInterval(show, 1000);
+    try {
+      // Progress comes every 3 s; a long silence means the connection is dead.
+      const stop = new AbortController();
+      let silence = setTimeout(() => stop.abort(), 120000);
       try {
-        const id = data.job_id;
-        data = { job_id: id, ...(await (await fetch(`${API}/form3/jobs/${id}`)).json()) };
-        misses = 0;
-      } catch (e) {
-        if (++misses > 15) throw e;   // a short drop in the connection is not a failure
+        const res = await fetch(`${API}/form3`, { method: "POST", body: form, signal: stop.signal });
+        if (res.status === 413) data = { status: "failed", error: "This PDF is over the 4.5 MB this server accepts." };
+        else if (!res.ok) data = { status: "failed", ...(await res.json()) };
+        else {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let rest = "";
+          while (true) {
+            clearTimeout(silence);
+            silence = setTimeout(() => stop.abort(), 20000);
+            const { value, done } = await reader.read();
+            if (done) break;
+            rest += decoder.decode(value, { stream: true });
+            const lines = rest.split("\n");
+            rest = lines.pop();
+            for (const line of lines) if (line.trim()) data = JSON.parse(line);
+          }
+        }
+      } catch (e) { data.progress = "Connection dropped, waiting for the saved result"; }
+      finally { clearTimeout(silence); }
+      // The connection ended early: the reading may still finish and be saved.
+      while (data.status === "running" && Date.now() - started < 900000) {
+        await new Promise(done => setTimeout(done, 5000));
+        try {
+          const found = await fetch(`${API}/form3/jobs/${uploadId}`);
+          if (found.ok) data = await found.json();   // another copy of the app may not know it yet
+        } catch (e) { /* still offline */ }
       }
-    }
+      if (data.status === "running") data = { status: "failed", error: "No result after 15 minutes. Please upload again." };
+    } finally { clearInterval(clock); }
     if (data.status !== "succeeded") {
       statusEl.innerHTML = `<span style="color:var(--error-text)">Failed: ${escapeHtml(data.error || JSON.stringify(data))}</span>`;
       return;

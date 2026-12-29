@@ -40,7 +40,7 @@ def _tessdata_dir() -> str:
             "'tessdata-eng' PyPI packages, or set TESSDATA_PREFIX."
         )
     path = str(config.TESSDATA_PATH)
-    return path if path.endswith(("\\", "/")) else path + "\\"
+    return path if path.endswith(("\\", "/")) else path + "/"
 
 
 def _get_api() -> "tesserocr.PyTessBaseAPI":

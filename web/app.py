@@ -44,6 +44,14 @@ APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 
 
 @app.middleware("http")
+async def use_saved_document(request: Request, call_next):
+    # Defined before the password check, so it runs only after that has passed.
+    if shared_store.TOKEN and request.url.path != "/health":
+        await run_in_threadpool(shared_store.load)
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def require_password(request: Request, call_next):
     if not APP_PASSWORD or request.url.path == "/health":
         return await call_next(request)
@@ -63,6 +71,8 @@ async def require_password(request: Request, call_next):
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 
+from fastapi.concurrency import run_in_threadpool  # noqa: E402
+from web import api, shared_store  # noqa: E402
 from web.api import router as api_router  # noqa: E402  (after sys.path insert above)
 app.include_router(api_router)
 

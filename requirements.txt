@@ -14,3 +14,4 @@ litellm==1.106.6
 instructor==1.18.0
 mcp==2.3.0  # litellm's tool-calling path imports this unconditionally, even unused
 python-dotenv==1.2.1
+vercel-blob>=0.5.0,<0.6
